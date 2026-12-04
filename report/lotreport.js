@@ -1,15 +1,28 @@
-/* Lotline lot report (Sourcing › report): built entirely in the browser from Durham's own GIS (Ash chose instant
-   in-browser reports, Dec 3 2026). Needs vendor/jsts.min.js + report/lotscreen.js (the screen) loaded first.
+/* Lotline subdivision feasibility report (Sourcing › report). Built entirely in the browser from Durham's own GIS
+   (Ash chose instant in-browser reports, Dec 3 2026). Needs vendor/jsts.min.js + report/lotscreen.js loaded first.
+
+   PURPOSE: subdivision feasibility only (Ash, Dec 3 2026: "not a lot data viewer"). Every row on the page must help
+   decide whether, and how, the lot can be split. Rows that cannot be determined are left out, never shown as unknown.
 
    ACCURACY RULES (from the 115 St Paul St sample, rounds 1 and 2):
    * Every measurement is made in NC State Plane feet (EPSG:2264) on the county's own parcel shape, in a
      street-aligned frame that is a rigid rotation + shift of State Plane (distances and areas unchanged).
    * Longitude/latitude is used only to DRAW, through an affine fitted to Durham's own server output for the parcels
-     around the lot (the same server that makes the aerial), and the fit's error is reported.
-   * Web Mercator is never measured. Owner names and mailing addresses are never requested. */
+     around the lot, and the fit's error is reported.
+   * Web Mercator is never measured. Owner names, mailing addresses and assessed values are never requested.
+
+   DISTRICTS: the nine residential districts of UDO Sec. 4.1.1 (RR, RS-20, RS-10, RS-8, RS-M, RU-5, RU-5(2), RU-M,
+   RC; Ash confirmed the list Dec 3 2026). Each district's numbers come from screener_rules.json ("d:<district>:…",
+   each with its UDO section and quote). The hourly listing screen still covers RU-5 and RU-5(2) only (Ash's choice).
+
+   STREAM BUFFERS: width from the Sec. 8.5.4B.1 table (tier × watershed overlay × stream type), plus the 10 ft
+   building setback of Sec. 8.5.9C. Sec. 8.5.4C.1 measures from the top of the bank; Durham's hydro lines are single
+   lines along the channel, so the buffer is drawn from that line and the page says so. Durham's data does not say
+   whether a stream is perennial or intermittent: where the table differs, the larger width is used and the page
+   says so. */
 (function () {
   "use strict";
-  var LS = window.LotScreen, G = LS.geo, J = window.jsts;
+  var LS = window.LotScreen, G = LS.geo;
   var A = "https://services2.arcgis.com/G5vR3cOjh6g2Ed8E/arcgis/rest/services";
   var W = "https://webgis2.durhamnc.gov/server/rest/services";
   // The screen's inputs: EXACTLY what tracker/sourcing/gis.py asks for (same layers, fields and search boxes).
@@ -20,30 +33,43 @@
   // The report's extra layers (Durham's own servers).
   var PROP = W + "/PublicServices/Property/MapServer/4", ENV = W + "/PublicServices/Environmental/MapServer/";
   var PLAN = W + "/PublicServices/Planning/MapServer/", SWS = W + "/PublicWorksServices/StormwaterSystem/MapServer/";
-  var SAFE = "PIN,LOCATION_ADDR,ZONING,CITY,ACREAGE,CALCULATED_ACRES,DEEDED_ACRES,PLAT_BOOK,PLAT_PAGE,TOTAL_LAND_VALUE_ASSESSED," +
-             "TOTAL_BLDG_VALUE_ASSESSED,TOTAL_OBLDG_VALUE,TOTAL_PROP_VALUE,HEATED_AREA,PHYADDR_ZIP";            // no owner fields, ever
-  var BUFFER_FT = 100, STREAM_NEAR_FT = 150;
+  var SAFE = "PIN,LOCATION_ADDR,ZONING,CITY,CALCULATED_ACRES,DEEDED_ACRES,PHYADDR_ZIP";     // no owner fields or values, ever
+  var DISTRICTS = ["RR", "RS-20", "RS-10", "RS-8", "RS-M", "RU-5", "RU-5(2)", "RU-M", "RC"];
+  var SMALL_ANY_TIER = ["RC", "RS-M", "RU-M", "RU-5", "RU-5(2)"];
+  var WS_COLS = ["M/LR-A", "M/LR-B", "E-A", "E-B", "F/J-A", "F/J-B"];
+  var SETBACK_FT = 10;                       // Sec. 8.5.9C: "at least ten feet from the edge of the riparian buffer"
   var CACHE = {};
+  var UI = (function () {                    // the reader's map choices, kept while the page is open
+    var d = { lot: true, split: true, envelope: true, house: true, stream: true, meas: false, base: "street" };
+    try { var s = JSON.parse(sessionStorage.getItem("lr_ui") || "null"); if (s) Object.keys(d).forEach(function (k) { if (k in s) d[k] = s[k]; }); } catch (e) { /* private mode */ }
+    return d;
+  })();
+  function saveUI() { try { sessionStorage.setItem("lr_ui", JSON.stringify(UI)); } catch (e) { /* private mode */ } }
 
   // ── small helpers ────────────────────────────────────────────────────────────────────────────────────────────────
   function esc(s) { return String(s == null ? "" : s).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); }
   function f1(v) { return (Math.round(v * 10) / 10).toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }); }
   function f0(v) { return Math.round(v).toLocaleString("en-US"); }
-  function money(v) { return v == null ? "Not available" : "$" + Math.round(v).toLocaleString("en-US"); }
+  function ft(v) { return f0(v) + " ft"; }
+  function sf(v) { return f0(v) + " sf"; }
   function cap1(s) { s = String(s || ""); return s.charAt(0).toUpperCase() + s.slice(1); }
   function title(s) { return String(s || "").toLowerCase().replace(/(^|[^a-z'])([a-z])/g, function (m, a, b) { return a + b.toUpperCase(); }); }
-  function dq(q) { return String(q || "").replace(/\s+([,.;:)])/g, "$1"); }        // UDO page text puts a space before glossary punctuation
+  function tierName(t) { return { URBAN: "Urban", SUBURBAN: "Suburban", RURAL: "Rural", DOWNTOWN: "Downtown", "COMPACT NEIGHBORHOOD": "Compact Neighborhood", COMPACT: "Compact Neighborhood" }[String(t || "").toUpperCase()] || title(t); }
+  // UDO quotes as shown: the page text puts a space before glossary punctuation, and table cells left blank are
+  // printed as dashes; neither belongs on screen (Ash: no dashes in the interface)
+  function dq(q) { return String(q || "").replace(/\s+([,.;:)])/g, "$1").replace(/\s*[\u2013\u2014]\s*/g, " (blank) ").replace(/\s+/g, " ").trim(); }
   function pyRound(x) { var f = Math.floor(x), d = x - f; return d > 0.5 ? f + 1 : d < 0.5 ? f : (f % 2 === 0 ? f : f + 1); }
   function today() { return new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" }); }
+  function clone(o) { return JSON.parse(JSON.stringify(o)); }
 
   // ── talking to Durham's map services ─────────────────────────────────────────────────────────────────────────────
   function post(url, params, ms) {
     var body = Object.keys(params).map(function (k) { return encodeURIComponent(k) + "=" + encodeURIComponent(params[k]); }).join("&");
     var ctl = window.AbortController ? new AbortController() : null, t = setTimeout(function () { if (ctl) ctl.abort(); }, ms || 30000);
     return fetch(url, { method: "POST", body: body, headers: { "Content-Type": "application/x-www-form-urlencoded" }, signal: ctl ? ctl.signal : undefined, credentials: "omit", referrerPolicy: "no-referrer" })
-      .then(function (r) { if (!r.ok) throw new Error("Durham's map service answered " + r.status); return r.json(); })
-      .then(function (j) { clearTimeout(t); if (j && j.error) throw new Error("map service error: " + (j.error.message || JSON.stringify(j.error))); return j; },
-            function (e) { clearTimeout(t); throw e && e.name === "AbortError" ? new Error("Durham's map service did not answer in time") : e; });
+      .then(function (r) { if (!r.ok) throw new Error("Durham's map service answered " + r.status + "."); return r.json(); })
+      .then(function (j) { clearTimeout(t); if (j && j.error) throw new Error("Map service error: " + (j.error.message || JSON.stringify(j.error))); return j; },
+            function (e) { clearTimeout(t); throw e && e.name === "AbortError" ? new Error("Durham's map service did not answer in time.") : e; });
   }
   function query(layer, where, fields, env, sr) {                 // gis.query(): same parameters
     var p = { where: where || "1=1", outFields: fields || "*", outSR: sr || 2264, f: "json", returnGeometry: "true" };
@@ -84,10 +110,10 @@
       };
       var extra = {
         prop: [PROP, "PIN = " + sqlq(pin), SAFE, null], around: [PROP, "1=1", "OBJECTID,PIN", pad(b, 200)], around4326: [PROP, "1=1", "OBJECTID,PIN", pad(b, 200), 4326],
-        hydro_lines: [ENV + "0", "1=1", "OBJECTID", pad(b, 600)], hydro_polys: [ENV + "8", "1=1", "NAME", pad(b, 600)], flood_dev: [ENV + "6", "1=1", "ZoneCode", pad(b, 600)],
-        steep: [ENV + "9", "1=1", "OBJECTID", pad(b, 200)], contours: [ENV + "3", "1=1", "ELEV", pad(b, 30)], soils: [ENV + "4", "1=1", "DSL_NAME", b],
-        watershed: [PLAN + "3", "1=1", "NAME,WATERSHED", b], basins: [PLAN + "9", "1=1", "BASIN", b], nat_historic: [PLAN + "11", "1=1", "*", b],
-        zoning: [PLAN + "12", "1=1", "UDO_LABEL", b], sw_pipes: [SWS + "6", "1=1", "OBJECTID", pad(b, 200)], sw_structs: [SWS + "2", "1=1", "OBJECTID", pad(b, 200)],
+        hydro_lines: [ENV + "0", "1=1", "OBJECTID,FTR_CODE", pad(b, 600)], hydro_polys: [ENV + "8", "1=1", "NAME", pad(b, 600)], flood_dev: [ENV + "6", "1=1", "ZoneCode", pad(b, 600)],
+        steep: [ENV + "9", "1=1", "OBJECTID", pad(b, 200)], contours: [ENV + "3", "1=1", "ELEV", pad(b, 30)],
+        watershed: [PLAN + "3", "1=1", "NAME,WATERSHED", b], zoning: [PLAN + "12", "1=1", "UDO_LABEL", b],
+        sw_pipes: [SWS + "6", "1=1", "OBJECTID", pad(b, 200)], sw_structs: [SWS + "2", "1=1", "OBJECTID", pad(b, 200)],
         sw_channels: [SWS + "4", "1=1", "OBJECTID", pad(b, 200)], sw_facilities: [SWS + "1", "1=1", "SCMID", pad(b, 200)]
       };
       var run = function (target, name, a) {
@@ -97,7 +123,7 @@
       Object.keys(jobs).forEach(function (k) { all.push(run(out.surr, k, jobs[k])); });
       Object.keys(extra).forEach(function (k) { all.push(run(out, k, extra[k])); });
       return Promise.all(all).then(function () {
-        ["buildings", "roads", "tiers"].forEach(function (k) { if (out.surr[k] === null) throw new Error("Durham's " + k + " layer could not be read (" + out.errors[k] + "). Try again in a minute."); });
+        ["buildings", "roads", "tiers"].forEach(function (k) { if (out.surr[k] === null) throw new Error("Durham's " + k + " layer could not be read (" + out.errors[k] + "). Please try again in a minute."); });
         ["historic", "npo", "flood"].forEach(function (k) { if (out.surr[k] === null) out.surr[k] = []; });
         return out;
       });
@@ -113,6 +139,11 @@
     var s = 0; for (var i = 0; i < c.length; i++) { var a = c[i], b = c[(i + 1) % c.length]; s += a[0] * b[1] - b[0] * a[1]; }
     if (s < 0) c.reverse();
     return c.map(function (q) { return [Math.round(q[0] * 1e4) / 1e4, Math.round(q[1] * 1e4) / 1e4]; });
+  }
+  function polysOnly(g) {                  // overlay results can carry stray lines or points; keep the area only
+    if (!g || g.getGeometryType() !== "GeometryCollection") return g;
+    var ps = G.parts(g).filter(function (p) { return /Polygon/.test(p.getGeometryType()); });
+    return ps.length ? G.union(ps) : G.GF.createPolygon();
   }
   function ringsOf(g) { if (!g || g.isEmpty()) return []; return G.parts(g).filter(function (p) { return p.getGeometryType() === "Polygon" && p.getArea() > 1; }).map(ringOf); }
   function linesOf(g) { if (!g || g.isEmpty()) return []; return G.parts(g).filter(function (p) { return p.getLength() > 0; }).map(function (p) { return G.coordsOf(p); }); }
@@ -175,17 +206,80 @@
     return { cx: Math.round(fallback[0] * 100) / 100, cy: Math.round(fallback[1] * 100) / 100, w: w, d: d, rot: 0 };
   }
 
+  // ── district standards (from screener_rules.json, each with its UDO section and quote) ───────────────────────────
+  function byId(rd) { var o = {}; rd.rules.forEach(function (r) { o[r.id] = r; }); return o; }
+  function districtValues(by, zoning, tier, inWs) {
+    var d = zoning === "RU-5(2)" ? "RU-5" : zoning;                   // RU-5 and RU-5(2) share a column in Sec. 7.1.2B
+    var where = d === "RR" ? (tier === "RURAL" ? (inWs ? "rural_ws" : "rural") : "other") : "";
+    var rule = function (k) { return by["d:" + d + ":" + k + (where ? ":" + where : "")] || null; };
+    var num = function (k) { var r = rule(k); return r && r.value != null ? (r.unit === "ac" ? r.value * 43560 : r.value) : null; };
+    if (num("min_lot_area") == null) return null;
+    var ff = by["d:" + d + ":flag_front_width"] || null;
+    return { area: num("min_lot_area"), width: num("min_lot_width"), street: num("street_yard"), side: num("side_yard"), rear: num("rear_yard"),
+             total: tier === "URBAN" ? null : num("side_total"), flagFront: ff ? ff.value : null, where: where,
+             src: { area: rule("min_lot_area"), width: rule("min_lot_width"), street: rule("street_yard"), side: rule("side_yard"), total: rule("side_total"), rear: rule("rear_yard"), flagFront: ff } };
+  }
+  function smallValues(by) {
+    var v = function (i) { return by[i] ? by[i].value : null; };
+    return { area: v("small_lot_min_area"), width: v("small_lot_min_width"), street: v("small_lot_street_yard"), side: v("small_lot_side_yard"), rear: v("small_lot_rear_yard"),
+             total: null, flagFront: null, footprint: v("small_lot_footprint_cap"), heated: v("small_lot_house_cap"),
+             src: { area: by.small_lot_min_area, width: by.small_lot_min_width, street: by.small_lot_street_yard, side: by.small_lot_side_yard, rear: by.small_lot_rear_yard } };
+  }
+  function screenWith(rulesData, attrs, geom, surr, zoning, v) {     // the browser screen, run with one district's numbers
+    var rd = clone(rulesData); rd.zones = [zoning]; rd.small_lot_option_enabled = false;
+    var set = { min_lot_area: v.area, min_lot_width: v.width, street_yard: v.street, side_yard: v.side, rear_yard: v.rear };
+    rd.rules.forEach(function (r) { if (set[r.id] != null) r.value = set[r.id]; });
+    var P = LS.params(rd); if (v.flagFront != null) P.front_lot_width_std = v.flagFront;
+    var sc = LS.screen(attrs, geom, surr, P); sc.P = P; return sc;
+  }
+  function bufferWidth(by, tier, wsCode) {                            // Sec. 8.5.4B.1 table, read from its quoted row
+    var row = by["buffer_row:" + (/COMPACT|DOWNTOWN/.test(String(tier || "").toUpperCase()) ? "DOWNTOWN" : String(tier || "").toUpperCase())];
+    if (!row) return null;
+    var t = row.quote.split(" Width ")[1].trim().split(/\s+/), pairs = [];
+    for (var i = 0; i < t.length;) { var p = { p: t[i], i: t[i + 1] }; i += 2; if (t[i] === "1") { p.hd = true; i++; } pairs.push(p); }
+    var code = String(wsCode || "").toUpperCase().replace(/\s+/g, ""), col = 0;
+    WS_COLS.forEach(function (c, k) { if (code.indexOf(c) === 0) col = k + 1; });
+    var pr = pairs[col]; if (!pr || pr.p === "NA") { pr = pairs[0]; col = 0; }
+    var P = parseFloat(pr.p), I = parseFloat(pr.i);
+    if (isNaN(P) || isNaN(I)) return null;
+    return { w: Math.max(P, I), p: P, i: I, same: P === I, hd: !!pr.hd, overlay: col ? WS_COLS[col - 1] : "", tier: tier };
+  }
+
   function build(Graw, rulesData) {
-    var P = LS.params(rulesData), by = {}; rulesData.rules.forEach(function (r) { by[r.id] = r; });
-    var feat = Graw.parcel[0], attrs = feat.attributes || {};
-    var sc = LS.screen(attrs, feat.geometry, Graw.surr, P), res = sc.res, sk = sc.sketch, det = sc.detail;
-    var g = sk.lot || LS.esriGeom(feat.geometry);
+    var by = byId(rulesData), feat = Graw.parcel[0], attrs = feat.attributes || {}, L_ = LS.labels;
+    var zoning = String(attrs.ZONING || "").trim().toUpperCase(), isRes = DISTRICTS.indexOf(zoning) >= 0;
+    var g0 = LS.esriGeom(feat.geometry);
+    var wsF = (Graw.watershed || []).filter(function (f) { var q = esri(f); return q && q.intersects(g0); })[0];
+    var wsCode = wsF ? String(wsF.attributes.WATERSHED || "").trim() : "", wsName = wsF ? String(wsF.attributes.NAME || "").trim() : "";
+    var V = null, sc, tier;
+    if (isRes) {
+      V = districtValues(by, zoning, "", !!wsF);
+      sc = screenWith(rulesData, attrs, feat.geometry, Graw.surr, zoning, V);
+      tier = String(sc.res.tier || "").toUpperCase();
+      var V2 = districtValues(by, zoning, tier, !!wsF);                  // RR depends on the tier; side totals end in the Urban Tier
+      if (["area", "width", "street", "side", "rear"].some(function (k) { return V2[k] !== V[k]; })) sc = screenWith(rulesData, attrs, feat.geometry, Graw.surr, zoning, V2);
+      V = V2;
+    } else {
+      sc = LS.screen(attrs, feat.geometry, Graw.surr, LS.params(rulesData)); sc.P = LS.params(rulesData);
+      tier = String(sc.res.tier || "").toUpperCase();
+      if (sc.res.label === L_.NOT_ZONED) sc.res.why = [zoning === "PDR" ? "PDR lots follow their approved development plan (Sec. 6.11), so there are no standard minimums to screen against"
+        : "zoned " + (zoning || "with no district") + "; this page screens the nine residential districts in Sec. 4.1.1"];
+    }
+    var res = sc.res, sk = sc.sketch, det = sc.detail;
+    var screened = isRes && [L_.MEETS, L_.UNCLEAR, L_.FAILS].indexOf(res.label) >= 0;
+    // the Small Lot Option, run as its own path (Sec. 7.1.2C)
+    var smallOk = isRes && (SMALL_ANY_TIER.indexOf(zoning) >= 0 || (tier === "URBAN" && zoning !== "RS-20"));
+    var VS = smallValues(by), sc2 = null;
+    if (screened && smallOk) sc2 = screenWith(rulesData, attrs, feat.geometry, Graw.surr, zoning, VS);
+    var small0 = sc2 && sc2.detail.side0 ? sc2.detail.side0 : null;
+    var stdOK = !!(det.best && det.best.cand.grade !== "fail");
+    var useSmall = screened && !stdOK && small0 && small0.grade !== "fail";
+
+    var g = sk.lot || g0;
     if (g.getNumGeometries() > 1) { var big = null; G.parts(g).forEach(function (q) { if (!big || q.getArea() > big.getArea()) big = q; }); g = big; }
-    // the frame: the screen's chosen street side, else its first street side, else the street nearest the lot
-    var F = det.best ? det.best.F : det.frame0 || null;
+    var F = useSmall ? sc2.detail.frame0 : det.best ? det.best.F : det.frame0 || null;
     if (!F) {
-      var rs = roadSegs(Graw.surr), fr0 = rs.segs.length ? LS.frontage(g, rs.segs, rs.names) : null;
-      var main = null;
+      var rs = roadSegs(Graw.surr), fr0 = rs.segs.length ? LS.frontage(g, rs.segs, rs.names) : null, main = null;
       if (fr0 && fr0.groups.length) fr0.groups[0].segs.forEach(function (s) { if (!main || s.getLength() > main.getLength()) main = s; });
       if (!main) LS.segs(g).forEach(function (s) { if (!main || s.getLength() > main.getLength()) main = s; });
       F = new LS.Frame(g, main);
@@ -200,125 +294,125 @@
             q0: cy[0] * FA.a + cy[1] * FA.d, q1: cy[0] * FA.b + cy[1] * FA.e, q2: cy[0] * (FA.c - af.x0) + cy[1] * (FA.f - af.y0) + cy[2] };
     }
     var house = sk.house ? F.to(sk.house) : null, others = (det.others || []).map(function (o) { return F.to(o); });
-    var R = { min_area: P.min_area, min_width: P.min_width, street_yard: P.street_yard, side: P.side, rear: P.rear };
-    var zoning = res.zoning, tier = res.tier || "";
     var reducedOk = tier === "URBAN" || (tier === "SUBURBAN" && (zoning.indexOf("RU") === 0 || zoning === "RS-M"));
-    var screened = P.zones.indexOf(zoning) >= 0 && [LS.labels.OUTSIDE, LS.labels.NOT_RES, LS.labels.NOT_ZONED].indexOf(res.label) < 0;
 
-    // streams and water: distances measured on the county shape; buffers drawn 100 ft from every mapped stream / water body
-    var streams = (Graw.hydro_lines || []).map(esri).filter(Boolean), water = (Graw.hydro_polys || []).map(esri).filter(Boolean);
-    var dStream = streams.length ? Math.min.apply(null, streams.map(function (s) { return s.distance(g); })) : null;
-    var dWater = water.length ? Math.min.apply(null, water.map(function (s) { return s.distance(g); })) : null;
-    var near = Math.min(dStream == null ? Infinity : dStream, dWater == null ? Infinity : dWater);
-    var bufG = null;
-    if (near <= STREAM_NEAR_FT) {
-      bufG = G.union(streams.concat(water).filter(function (s) { return s.distance(g) <= STREAM_NEAR_FT + BUFFER_FT; }).map(function (s) { return G.buf(s, BUFFER_FT); }));
-      bufG = bufG ? bufG.intersection(G.buf(g, 300)) : null;
+    // streams and their buffers (Sec. 8.5.4): drawn from Durham's stream lines and water bodies
+    var bw = bufferWidth(by, tier, wsCode);
+    var isStream = function (f) { var c = String((f.attributes || {}).FTR_CODE || "").trim().toUpperCase(); return !c || /^(STREAM|RIVER)/.test(c); };
+    var streams = (Graw.hydro_lines || []).filter(isStream).map(esri).filter(Boolean), water = (Graw.hydro_polys || []).map(esri).filter(Boolean);
+    var dist = function (list) { return list.length ? Math.min.apply(null, list.map(function (s) { return s.distance(g); })) : null; };
+    var dStream = dist(streams), dWater = dist(water);
+    var bufG = null, setG = null, bufOnLot = 0, setOnLot = 0;
+    if (bw && streams.length + water.length) {
+      var reach = streams.concat(water).filter(function (s) { return s.distance(g) <= bw.w + SETBACK_FT + 300; });
+      if (reach.length) {
+        var win = G.buf(g, 350);
+        var bu = G.union(reach.map(function (s) { return G.buf(s, bw.w); })), se = G.union(reach.map(function (s) { return G.buf(s, bw.w + SETBACK_FT); }));
+        bufOnLot = bu.intersection(g).getArea(); setOnLot = se.intersection(g).getArea();
+        bufG = bu.intersection(win); setG = se.intersection(win);
+      }
     }
-    var bufF = bufG ? F.to(bufG) : null;
+    var bufF = bufG && !bufG.isEmpty() ? F.to(bufG) : null, setF = setG && !setG.isEmpty() ? F.to(setG) : null;
+    var near = function (s) { return s.distance(g) < 450; };
 
     // the proposed layout: the screen's own best layout, with the test house placed where it fits nearest the middle
-    var prop = { mode: "none", poleW: reducedOk ? P.pole_reduced : P.pole_std, poleSide: "right", lineY: 0, shared: false, split: (LB[0] + LB[2]) / 2,
-                 house: { cx: (LB[0] + LB[2]) / 2, cy: LB[3] * 0.75, w: P.house_w, d: P.house_d, rot: 0 }, heated: 1200, stories: 2, height: 26 };
+    var Pstd = sc.P, hw = Pstd.house_w, hd = Pstd.house_d;
+    var Rs = V ? { min_area: V.area, min_width: V.width, street_yard: V.street, side: V.side, rear: V.rear } : null;
+    var Rsm = { min_area: VS.area, min_width: VS.width, street_yard: VS.street, side: VS.side, rear: VS.rear };
+    var prop = { mode: "none", poleW: reducedOk ? Pstd.pole_reduced : Pstd.pole_std, poleSide: "right", lineY: 0, shared: false, split: (LB[0] + LB[2]) / 2,
+                 house: { cx: (LB[0] + LB[2]) / 2, cy: LB[3] * 0.75, w: hw, d: hd, rot: 0 }, heated: 1200, stories: 2, height: 26 };
     var best = det.best;
     var clearOf = function (env) {
       if (!env || env.isEmpty()) return env;
-      var c = env;
-      var sheds = others.filter(function (o) { return o.intersects(env); });
-      if (sheds.length) c = c.difference(G.buf(G.union(sheds), P.side));
-      if (bufF) c = c.difference(bufF);
+      var c = env, sheds = others.filter(function (o) { return o.intersects(env); });
+      if (sheds.length) c = c.difference(G.buf(G.union(sheds), V ? V.side : 5));
+      if (setF) c = c.difference(setF);
       return c;
     };
-    if (screened && best && best.kind === "flag lot") {
+    var sideNew = function (x, R) {
+      var cut = G.box(LB[0] - 5, -5, x, LB[3] + 5), left = L.intersection(cut), right = L.difference(cut);
+      var newLot = !house || left.intersects(house.getCentroid()) ? right : left;      // same rule as calc(): with no house, the new lot is on the right
+      return placeHouse(clearOf(LS.envelope(newLot, R, null)), hw, hd, G.centroidXY(newLot));
+    };
+    if (useSmall) { prop.mode = "small"; prop.split = small0.x; prop.house = sideNew(small0.x, Rsm); }
+    else if (screened && best && best.kind === "flag lot") {
       var cd = best.cand, rear = L.intersection(G.box(LB[0] - 5, cd.rear_y, LB[2] + 5, LB[3] + 5));
       prop.mode = "flag"; prop.poleW = cd.pole_ft; prop.poleSide = cd.side; prop.lineY = cd.rear_y;
-      prop.house = placeHouse(clearOf(G.bufMitre(rear, -P.side)), P.house_w, P.house_d, G.centroidXY(rear));
-    } else if (screened && best && best.kind === "side-by-side split") {
-      var x = best.cand.x, cut = G.box(LB[0] - 5, -5, x, LB[3] + 5), left = L.intersection(cut), right = L.difference(cut);
-      var newLot = house && left.intersects(house.getCentroid()) ? right : left;
-      prop.mode = "side"; prop.split = x;
-      prop.house = placeHouse(clearOf(LS.envelope(newLot, R, null)), P.house_w, P.house_d, G.centroidXY(newLot));
-    } else if (screened && house) {
-      var hb = G.bounds(house), ry = Math.min(hb[3] + P.rear, LB[3] - 20), rr = L.intersection(G.box(LB[0] - 5, ry, LB[2] + 5, LB[3] + 5));
+      prop.house = placeHouse(clearOf(G.bufMitre(rear, -V.side)), hw, hd, G.centroidXY(rear));
+    } else if (screened && best && best.kind === "side-by-side split") { prop.mode = "side"; prop.split = best.cand.x; prop.house = sideNew(best.cand.x, Rs); }
+    else if (screened && house) {
+      var hb = G.bounds(house), ry = Math.min(hb[3] + V.rear, LB[3] - 20), rr = L.intersection(G.box(LB[0] - 5, ry, LB[2] + 5, LB[3] + 5));
       prop.mode = "flag"; prop.lineY = ry;
-      prop.house = placeHouse(clearOf(G.bufMitre(rr, -P.side)), P.house_w, P.house_d, G.centroidXY(rr));
-    } else if (screened) {
-      prop.mode = "side";
-      var lc = L.intersection(G.box(LB[0] - 5, -5, prop.split, LB[3] + 5));
-      prop.house = placeHouse(clearOf(LS.envelope(lc, R, null)), P.house_w, P.house_d, G.centroidXY(lc));
-    }
+      prop.house = placeHouse(clearOf(G.bufMitre(rr, -V.side)), hw, hd, G.centroidXY(rr));
+    } else if (screened) { prop.mode = "side"; prop.house = sideNew(prop.split, Rs); }
 
-    // site constraints
+    // site constraints that change what can be split
     var pa = (Graw.prop && Graw.prop[0]) ? Graw.prop[0].attributes : {};
     var pg = (Graw.prop && Graw.prop[0]) ? LS.esriGeom(Graw.prop[0].geometry) : null;
-    var named = function (list, key) { var o = []; (list || []).forEach(function (f) { var v = (f.attributes || {})[key]; v = v == null ? "" : String(v).trim(); if (v && o.indexOf(v) < 0) o.push(v); }); return o; };
-    var onLot = function (list, key, min) {
-      var o = {}; (list || []).forEach(function (f) { var q = esri(f); if (!q) return; var a = q.intersection(g).getArea(); if (a > (min || 1)) { var k = String((f.attributes || {})[key] || "").trim(); o[k] = (o[k] || 0) + a; } });
-      return Object.keys(o).map(function (k) { return [k, Math.round(o[k])]; }).sort(function (a, b) { return b[1] - a[1]; });
-    };
-    var floodHere = onLot(Graw.flood_dev, "ZoneCode");
-    var sfha = (Graw.flood_dev || []).filter(function (f) { var z = (f.attributes || {}).ZoneCode; return z && z !== "X" && z !== "0.2 PCT ANNUAL CHANCE FLOOD HAZARD"; }).map(esri).filter(Boolean);
-    var steepOn = (Graw.steep || []).map(esri).filter(function (q) { return q && q.intersects(g); }).length;
-    var contOn = [], contNear = [];
-    (Graw.contours || []).forEach(function (f) { var q = esri(f), e = (f.attributes || {}).ELEV; if (!q || e == null) return; if (q.intersects(g)) { if (contOn.indexOf(e) < 0) contOn.push(e); } else if (q.distance(g) < 30 && contNear.indexOf(e) < 0) contNear.push(e); });
-    contOn.sort(function (a, b) { return a - b; }); contNear.sort(function (a, b) { return a - b; });
-    var ws = (Graw.watershed || [])[0], wsA = ws ? ws.attributes : null;
+    var REG = function (z) { return z && z !== "X" && z !== "0.2 PCT ANNUAL CHANCE FLOOD HAZARD"; };
+    var floodOn = 0; (Graw.flood_dev || []).forEach(function (f) { var q = esri(f); if (q && REG((f.attributes || {}).ZoneCode)) floodOn += q.intersection(g).getArea(); });
+    var sfha = (Graw.flood_dev || []).filter(function (f) { return REG((f.attributes || {}).ZoneCode); }).map(esri).filter(Boolean);
+    var contOn = [];
+    (Graw.contours || []).forEach(function (f) { var q = esri(f), e = (f.attributes || {}).ELEV; if (q && e != null && q.intersects(g) && contOn.indexOf(e) < 0) contOn.push(e); });
+    contOn.sort(function (a, b) { return a - b; });
+    var zl = {}; (Graw.zoning || []).forEach(function (f) { var q = esri(f); if (!q) return; var a = q.intersection(g).getArea(); if (a > 1) { var k = String((f.attributes || {}).UDO_LABEL || "").trim(); zl[k] = (zl[k] || 0) + a; } });
+    var swKeys = ["sw_pipes", "sw_structs", "sw_channels", "sw_facilities"];
     var site = {
-      dist_stream: dStream, dist_water: dWater, water_names: named(Graw.hydro_polys, "NAME"), near_water: near <= STREAM_NEAR_FT,
-      flood_here: floodHere.map(function (z) { return z[0]; }), flood_sfha_area: floodHere.filter(function (z) { return z[0] !== "X" && z[0] !== "0.2 PCT ANNUAL CHANCE FLOOD HAZARD"; }).reduce(function (a, z) { return a + z[1]; }, 0),
-      dist_sfha: sfha.length ? Math.min.apply(null, sfha.map(function (q) { return q.distance(g); })) : null,
-      steep_on: steepOn, steep_near: (Graw.steep || []).length, contours_on: contOn, contours_near: contNear,
-      watershed: wsA ? wsA.NAME : "", watershed_code: wsA ? String(wsA.WATERSHED || "").trim() : "", basin: named(Graw.basins, "BASIN").join(", "),
-      historic_local: res.historic_district, historic_national: (Graw.nat_historic || []).map(esri).filter(function (q) { return q && q.intersects(g); }).length > 0,
-      npo: res.npo, zoning: onLot(Graw.zoning, "UDO_LABEL"), soils: onLot(Graw.soils, "DSL_NAME"),
-      sw_count: ["sw_pipes", "sw_structs", "sw_channels", "sw_facilities"].reduce(function (a, k) { return a + ((Graw[k] || []).length); }, 0),
-      sw_known: ["sw_pipes", "sw_structs", "sw_channels", "sw_facilities"].every(function (k) { return Graw[k] !== null && Graw[k] !== undefined; }),
-      errors: Graw.errors || {}
+      buffer: bw, dist_stream: dStream, dist_water: dWater, buffer_on_lot: bufOnLot, setback_on_lot: setOnLot,
+      flood_on_lot: floodOn, dist_flood: sfha.length ? Math.min.apply(null, sfha.map(function (q) { return q.distance(g); })) : null, flood_known: Graw.flood_dev != null,
+      steep_on: (Graw.steep || []).map(esri).filter(function (q) { return q && q.intersects(g); }).length > 0, steep_known: Graw.steep != null, contours_on: contOn,
+      watershed: wsName, watershed_code: wsCode, watershed_known: Graw.watershed != null,
+      historic_local: res.historic_district, npo: res.npo, split_zoning: Object.keys(zl).filter(function (k) { return zl[k] > 0.02 * g.getArea(); }),
+      sw_count: swKeys.reduce(function (a, k) { return a + ((Graw[k] || []).length); }, 0), sw_known: swKeys.every(function (k) { return Graw[k] != null; }), corner: !!res.corner
     };
 
-    // accuracy checks (every one computed here, from the same county shape)
+    // accuracy checks (each computed here, from the same county shape)
     var lotSf = g.getArea(), checks = [];
-    var calcSf = pa.CALCULATED_ACRES != null ? pa.CALCULATED_ACRES * 43560 : attrs.CALCULATED_ACRES != null ? attrs.CALCULATED_ACRES * 43560 : null;
-    var deedSf = pa.DEEDED_ACRES ? pa.DEEDED_ACRES * 43560 : null;
-    var pct = function (a, b) { return Math.abs(a - b) / b * 100; };
-    var acreNote = function (v) { return Math.abs(lotSf - v) <= 218; };          // county acres are rounded to 0.01 acre (±218 sf)
-    if (calcSf) checks.push({ c: "Lot area vs the county's CALCULATED_ACRES (" + pa.CALCULATED_ACRES + " ac)", r: f0(lotSf) + " sf measured vs " + f0(calcSf) + " sf: " + f1(pct(lotSf, calcSf)) + "% apart" + (acreNote(calcSf) ? ", within the county's rounding to 0.01 acre" : ""), ok: pct(lotSf, calcSf) <= 2 || acreNote(calcSf) });
-    if (deedSf) checks.push({ c: "Lot area vs the deeded acreage (" + pa.DEEDED_ACRES + " ac)", r: f1(pct(lotSf, deedSf)) + "% apart" + (acreNote(deedSf) ? ", within rounding" : ""), ok: pct(lotSf, deedSf) <= 2 || acreNote(deedSf) });
-    else checks.push({ c: "Lot area vs the deeded acreage", r: "No deeded acreage in county records", ok: null });
-    var hd = hausdorff(g, pg);
-    checks.push({ c: "Durham's parcel layer vs the copy the screen measures", r: hd == null ? "Durham's parcel layer could not be read" : "Largest difference " + (hd * 12 < 0.01 ? "under 0.01 in" : f1(hd * 12) + " in"), ok: hd == null ? null : hd < 0.5 });
-    checks.push({ c: "Drawing vs Durham's own map coordinates", r: af ? "Fitted to " + af.n + " corners of the parcels around the lot; largest error " + (af.worst_ft * 12).toFixed(2) + " in" : "Could not be fitted (Durham's parcel layer did not answer)", ok: af ? af.worst_ft < 0.5 : false });
+    var pct = function (a, b) { return Math.abs(a - b) / b * 100; }, round = function (v) { return Math.abs(lotSf - v) <= 218; };   // county acres are rounded to 0.01 acre
+    var calcAc = pa.CALCULATED_ACRES != null ? pa.CALCULATED_ACRES : attrs.CALCULATED_ACRES;
+    if (calcAc) checks.push({ c: "Lot area vs the county's calculated acreage (" + calcAc + " ac)", r: sf(lotSf) + " measured vs " + sf(calcAc * 43560) + ", " + f1(pct(lotSf, calcAc * 43560)) + "% apart" + (round(calcAc * 43560) ? " (within the county's rounding)" : ""), ok: pct(lotSf, calcAc * 43560) <= 2 || round(calcAc * 43560) });
+    if (pa.DEEDED_ACRES) checks.push({ c: "Lot area vs the deeded acreage (" + pa.DEEDED_ACRES + " ac)", r: f1(pct(lotSf, pa.DEEDED_ACRES * 43560)) + "% apart" + (round(pa.DEEDED_ACRES * 43560) ? " (within rounding)" : ""), ok: pct(lotSf, pa.DEEDED_ACRES * 43560) <= 2 || round(pa.DEEDED_ACRES * 43560) });
+    var hdd = hausdorff(g, pg);
+    if (hdd != null) checks.push({ c: "Durham's parcel layer vs the outline measured here", r: "Largest difference " + (hdd * 12 < 0.01 ? "under 0.01 in" : f1(hdd * 12) + " in"), ok: hdd < 0.5 });
+    if (af) checks.push({ c: "Drawing vs Durham's own map coordinates", r: "Fitted to " + af.n + " parcel corners; largest error " + (af.worst_ft * 12).toFixed(2) + " in", ok: af.worst_ft < 0.5 });
     var lat = af ? af.cy[2] : 36, merc = (1 / Math.pow(Math.cos(lat * Math.PI / 180), 2) - 1) * 100;
-    checks.push({ c: "Units", r: "Measured in NC State Plane feet. Web map units would read this lot " + f0(merc) + "% too large, so they are never used to measure.", ok: true });
-    checks.push({ c: "Plat dimensions", r: pa.PLAT_BOOK ? "Plat Book " + String(pa.PLAT_BOOK).replace(/^0+/, "") + ", Page " + String(pa.PLAT_PAGE || "").replace(/^0+/, "") + ": dimensions are not in Durham's GIS; compare with the recorded plat" : "No plat reference in county records", ok: null });
-    checks.push({ c: "House outline vs the 2025 aerial", r: house ? "County building outline " + f0(sk.house.getArea()) + " sf. Switch the Site plan to the 2025 aerial and look for decks, porches or additions the outline leaves out." : "No building outline on the lot", ok: null });
+    checks.push({ c: "Units", r: "Measured in NC State Plane feet. Web map units would overstate this lot's area by " + f0(merc) + "%, so they are never used.", ok: true });
 
-    // the parcels around the lot, as Durham's server gives them in lon/lat (for drawing and the live outline check)
     var parcelsLL = { type: "FeatureCollection", features: (Graw.around4326 || []).filter(function (f) { return f.geometry && f.geometry.rings; }).map(function (f) {
       return { type: "Feature", properties: { PIN: (f.attributes || {}).PIN }, geometry: { type: "Polygon", coordinates: f.geometry.rings } }; }) };
-
     var q = {}; rulesData.rules.forEach(function (r) { q[r.id] = { q: dq(r.quote), s: r.section }; });
     var capR = by.reduced_pole_house_cap || {};
+    var stdApproved = V ? ["area", "width", "street", "side", "rear"].every(function (k) { return V.src[k] && V.src[k].approved === true; }) : true;
+    // the two paths side by side (Sec. 7.1.2B and Sec. 7.1.2C)
+    var smallLots = null;
+    if (small0) {
+      var F0 = sc2.detail.frame0, L0 = F0.to(g), B0 = G.bounds(L0), cut0 = G.box(B0[0] - 5, -5, small0.x, B0[3] + 5);
+      var a0 = L0.intersection(cut0), b0 = L0.difference(cut0);
+      smallLots = { a: a0.getArea(), b: b0.getArea() };
+    }
+    var smallWhy = smallOk ? "" : zoning === "RS-20" ? "Not allowed in RS-20 (Sec. 6.3.1A, note 3)." : "Allowed only in RC, RS-M, RU-M, RU-5 and RU-5(2), or in any district in the Urban Tier (Sec. 7.1.2C.1).";
     return {
       generated: today(), pin: res.pin, address: res.parcel_address || pa.LOCATION_ADDR || "", zip: pa.PHYADDR_ZIP || attrs.PHYADDR_ZIP || "",
-      M: M, FA: FA, east_is_plus_x: FA.a > 0, screened: screened,
+      M: M, FA: FA, east_is_plus_x: FA.a > 0, screened: screened, isRes: isRes,
       lot: ringOf(L), house: house ? ringOf(house) : null, sheds: others.map(ringOf).filter(Boolean),
       bldgs: (Graw.surr.buildings || []).map(esri).filter(Boolean).map(function (b2) { return ringOf(F.to(b2)); }).filter(Boolean),
-      buffers: bufF ? ringsOf(bufF) : [], streams: streams.filter(function (s) { return s.distance(g) < 600; }).map(function (s) { return linesOf(F.to(s)); }).reduce(function (a, b2) { return a.concat(b2); }, []),
+      buffers: bufF ? ringsOf(bufF) : [], setback: setF ? ringsOf(setF) : [],
+      streams: streams.filter(near).map(function (s) { return linesOf(F.to(s)); }).reduce(function (a, b2) { return a.concat(b2); }, []),
+      water: water.filter(near).map(function (s) { return ringsOf(F.to(s)); }).reduce(function (a, b2) { return a.concat(b2); }, []),
       parcels: parcelsLL, proposed: prop,
-      rules: { minArea: P.min_area, minWidth: P.min_width, street: P.street_yard, side: P.side, rear: P.rear, poleStd: P.pole_std, poleRed: P.pole_reduced,
-               frontFlag: P.front_lot_width_flag, cap: capR.value || 1200, capStories: 2, capHeight: 32, reducedOk: reducedOk, tier: tier, zoning: zoning,
-               draft: !Object.keys(by).filter(function (k) { return ["min_lot_area", "min_lot_width", "street_yard", "side_yard", "rear_yard", "flag_pole_standard", "flag_pole_reduced", "flag_remaining_lot_width"].indexOf(k) >= 0; }).every(function (k) { return by[k].approved === true; }),
+      rules: { district: zoning, tier: tier, reducedOk: reducedOk, std: V, small: VS, smallOk: smallOk, smallWhy: smallWhy,
+               poleStd: Pstd.pole_std, poleRed: Pstd.pole_reduced, frontFlag: Pstd.front_lot_width_flag, cap: capR.value || 1200, capStories: 2, capHeight: 32,
+               draft: !stdApproved || ["flag_pole_standard", "flag_pole_reduced", "flag_remaining_lot_width"].some(function (k) { return !by[k] || by[k].approved !== true; }),
                amended: (by.min_lot_area || {}).last_amended || "" },
+      paths: { std: { kind: best ? best.kind : "", pole: best && best.kind === "flag lot" ? best.cand.pole_ft : null, grade: best ? best.cand.grade : null },
+               small: small0 ? { grade: small0.grade, lots: smallLots } : null, clusterOk: lotSf >= 2 * 43560 },
       quotes: q, screen: res, corner: res.corner,
-      parcel: { pin: pa.PIN || res.pin, calc_ac: pa.CALCULATED_ACRES, deeded_ac: pa.DEEDED_ACRES, plat_book: String(pa.PLAT_BOOK || "").replace(/^0+/, ""), plat_page: String(pa.PLAT_PAGE || "").replace(/^0+/, ""),
-                land: pa.TOTAL_LAND_VALUE_ASSESSED, bldg: pa.TOTAL_BLDG_VALUE_ASSESSED, obldg: pa.TOTAL_OBLDG_VALUE, total: pa.TOTAL_PROP_VALUE, heated: pa.HEATED_AREA, lot_area: lotSf },
+      parcel: { pin: pa.PIN || res.pin, lot_area: lotSf },
       site: site, checks: checks, affine: af, house_sf: sk.house ? sk.house.getArea() : null
     };
   }
 
-  // ── the interactive report ───────────────────────────────────────────────────────────────────────────────────────
-  // geometry in feet (frame coordinates)
+  // ── geometry in feet (frame coordinates) for the interactive plan ────────────────────────────────────────────────
   function area(r) { var s = 0; for (var i = 0; i < r.length; i++) { var p = r[i], q = r[(i + 1) % r.length]; s += p[0] * q[1] - q[0] * p[1]; } return Math.abs(s) / 2; }
   function clip(r, axis, v, keepGE) {
     var out = [], k = axis === "x" ? 0 : 1;
@@ -365,7 +459,20 @@
   }
   function bounds(r) { var b = [Infinity, Infinity, -Infinity, -Infinity]; r.forEach(function (p) { b[0] = Math.min(b[0], p[0]); b[1] = Math.min(b[1], p[1]); b[2] = Math.max(b[2], p[0]); b[3] = Math.max(b[3], p[1]); }); return b; }
   function widest(r, y0, y1) { var m = 0; for (var y = y0; y <= y1 + 1e-9; y += 0.5) { var s = span(r, y); if (s) m = Math.max(m, s[1] - s[0]); } return m; }
-  function clone(o) { return JSON.parse(JSON.stringify(o)); }
+  function classify(lot) {                 // a lot's edges: street (front quarter), rear (back quarter), sides (the rest)
+    var nb = bounds(lot), o = { street: [], rear: [], side: [] };
+    edges(lot).forEach(function (e) {
+      var my = (e[0][1] + e[1][1]) / 2, horiz = Math.abs(e[1][1] - e[0][1]) < Math.abs(e[1][0] - e[0][0]);
+      if (horiz && my < nb[1] + 0.25 * (nb[3] - nb[1])) o.street.push(e); else if (horiz && my > nb[1] + 0.75 * (nb[3] - nb[1])) o.rear.push(e); else o.side.push(e);
+    });
+    return o;
+  }
+  function sideGaps(h, sideEdges) {        // distances from a house to the side lines on its left and on its right
+    var hb = bounds(h), mid = (hb[0] + hb[2]) / 2, l = [], r = [];
+    sideEdges.forEach(function (e) { ((e[0][0] + e[1][0]) / 2 < mid ? l : r).push(e); });
+    var d = function (es) { return es.length ? edgesDist(edges(h), es) : Infinity; };
+    return [d(l), d(r)];
+  }
 
   // ── a small SVG map (no WebGL needed): north-up Web Mercator DISPLAY only; nothing is measured on it ─────────────
   function SvgMap(el, opts) {
@@ -378,7 +485,7 @@
     var scaleEl = document.createElement("div"); scaleEl.className = "lr-sm-scale";
     var attrEl = document.createElement("div"); attrEl.className = "lr-sm-attr";
     var zoomEl = document.createElement("div"); zoomEl.className = "lr-sm-zoom";
-    zoomEl.innerHTML = '<button type="button" aria-label="Zoom in">+</button><button type="button" aria-label="Zoom out">−</button>';
+    zoomEl.innerHTML = '<button type="button" aria-label="Zoom in">+</button><button type="button" aria-label="Zoom out">&#8722;</button>';
     [tilesEl, ovEl, svg, labEl, scaleEl, attrEl, zoomEl].forEach(function (x) { el.appendChild(x); });
     function mx(lon) { return R * lon * Math.PI / 180; }
     function my(lat) { return R * Math.log(Math.tan(Math.PI / 4 + lat * Math.PI / 360)); }
@@ -392,10 +499,12 @@
     var bases = opts.bases, base = opts.base, layers = [], data = {}, labels = [], overlays = opts.overlays || [];
     self.addLayer = function (L) { L.visible = L.visible !== false; layers.push(L); };
     self.setData = function (id, g) { data[id] = g; };
+    self.layerVisible = function (id) { var v = null; layers.forEach(function (L) { if (L.id === id) v = L.visible; }); return v; };
     self.setVisible = function (id, v) {
+      var ov = false;
       layers.forEach(function (L) { if (L.id === id) L.visible = v; });
-      overlays.forEach(function (O) { if (O.id === id) O.visible = v; });
-      self.render(); refreshOverlays();
+      overlays.forEach(function (O) { if (O.id === id) { O.visible = v; ov = true; } });
+      if (ov) { self.render(); refreshOverlays(); }
     };
     self.setPaint = function (id, k, v) { layers.forEach(function (L) { if (L.id === id) L.paint[k] = v; }); };
     self.setBase = function (b) { base = b; tileCache = {}; tilesEl.innerHTML = ""; self.render(); };
@@ -466,15 +575,18 @@
         if (!L.visible || !data[L.source]) return;
         (data[L.source].features || []).forEach(function (f) {
           var P = L.paint, col = P.color === "prop" ? (f.properties.c || "#000") : P.color;
-          var drag = L.drag ? ' data-drag="' + L.drag + '"' : "";
+          var drag = L.drag ? ' data-drag="' + L.drag + '"' : "", dash = P.dash ? ' stroke-dasharray="' + P.dash + '"' : "";
+          var lid = ' data-layer="' + L.id + '"';
           if (L.type === "circle") {
             var p = toPx(f.geometry.coordinates);
-            out.push('<circle cx="' + p[0] + '" cy="' + p[1] + '" r="' + P.radius + '" fill="' + P.fill + '" stroke="' + col + '" stroke-width="' + P.width + '"' + drag + "/>");
+            out.push('<circle cx="' + p[0] + '" cy="' + p[1] + '" r="' + P.radius + '" fill="' + P.fill + '" stroke="' + col + '" stroke-width="' + P.width + '"' + lid + drag + "/>");
             return;
           }
-          var path = geomPath(f.geometry);
-          if (L.type === "fill") out.push('<path d="' + path + '" fill="' + col + '" fill-opacity="' + P.opacity + '" fill-rule="evenodd"' + (P.outline ? ' stroke="' + (P.outline === "prop" ? col : P.outline) + '" stroke-width="' + (P.width || 1) + '"' + (P.dash ? ' stroke-dasharray="' + P.dash + '"' : "") : ' stroke="none"') + drag + "/>");
-          else out.push('<path d="' + path + '" fill="none" stroke="' + col + '" stroke-opacity="' + (P.opacity == null ? 1 : P.opacity) + '" stroke-width="' + P.width + '"' + (P.dash ? ' stroke-dasharray="' + P.dash + '"' : "") + ' stroke-linejoin="round" stroke-linecap="round"' + drag + "/>");
+          var path = geomPath(f.geometry), sw = P.width || 1;
+          // a thin white casing under the main lines keeps them readable on the street map and on the aerial
+          if (P.casing) out.push('<path d="' + path + '" fill="none" stroke="#fff" stroke-opacity=".9" stroke-width="' + (sw + 3) + '" stroke-linejoin="round" stroke-linecap="round"/>');
+          if (L.type === "fill") out.push('<path d="' + path + '" fill="' + col + '" fill-opacity="' + P.opacity + '" fill-rule="evenodd"' + (P.outline ? ' stroke="' + (P.outline === "prop" ? col : P.outline) + '" stroke-width="' + sw + '"' + dash : ' stroke="none"') + ' stroke-linejoin="round"' + lid + drag + "/>");
+          else out.push('<path d="' + path + '" fill="none" stroke="' + col + '" stroke-opacity="' + (P.opacity == null ? 1 : P.opacity) + '" stroke-width="' + sw + '"' + dash + ' stroke-linejoin="round" stroke-linecap="' + (P.dash ? "butt" : "round") + '"' + lid + drag + "/>");
         });
       });
       svg.innerHTML = out.join("");
@@ -513,27 +625,47 @@
   var ACTIVE_MAP = null;
   window.addEventListener("resize", function () { if (ACTIVE_MAP && document.body.contains(ACTIVE_MAP.el)) ACTIVE_MAP.map.resize(); });
 
-  var LAYERS = [
-    { id: "streams", name: "Streams and water bodies", svc: "PublicServices/Environmental", show: "0,8" },
-    { id: "buffers", name: "Stream buffers (100 ft, drawn from mapped streams)", vector: true },
-    { id: "flood", name: "Flood zones", svc: "PublicServices/Environmental", show: "6" },
-    { id: "contours", name: "2 ft contours", svc: "PublicServices/Environmental", show: "3" },
-    { id: "steep", name: "Steep slopes (25% or more)", svc: "PublicServices/Environmental", show: "9" },
-    { id: "basins", name: "Stormwater regulatory basins", svc: "PublicServices/Planning", show: "9" },
-    { id: "watershed", name: "Watershed protection overlay", svc: "PublicServices/Planning", show: "3" },
-    { id: "historic", name: "Historic districts (local and national)", svc: "PublicServices/Planning", show: "10,11" },
-    { id: "npo", name: "Neighborhood Protection Overlay", svc: "PublicServices/Planning", show: "0" },
-    { id: "soils", name: "Soils", svc: "PublicServices/Environmental", show: "4" },
-    { id: "zoning", name: "Zoning", svc: "PublicServices/Planning", show: "12" },
-    { id: "tiers", name: "Development tiers", svc: "PublicServices/Planning", show: "5" },
-    { id: "swinfra", name: "Public stormwater pipes, structures and channels", svc: "PublicWorksServices/StormwaterSystem", show: "1,2,4,5,6" },
-    { id: "bldgs", name: "Building outlines (Durham impervious surfaces)", vector: true }
+  // ── map styling: black and one strong blue for the main lines, a deep teal for water, red only for violations ────
+  var INK = "#111111", BLUE = "#1d4ed8", WATER = "#0e7490", RED = "#b91c1c";
+  var GROUPS = [   // the five layer toggles; each shows its line style exactly as drawn on the map
+    { id: "lot", name: "Lot Lines", layers: ["lot", "parcels"], sw: '<path d="M2 8H30" stroke="' + INK + '" stroke-width="3"/>' },
+    { id: "split", name: "Proposed Split", layers: ["newline", "newline-hit", "split", "split-hit", "pole", "newhouse", "handle"], sw: '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="3" stroke-dasharray="7 4"/>' },
+    { id: "envelope", name: "Buildable Area", layers: ["envelope"], sw: '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="1.6" stroke-dasharray="2 3"/>' },
+    { id: "house", name: "Existing Buildings", layers: ["exist", "sheds", "bldgs"], sw: '<rect x="6" y="3" width="20" height="10" fill="' + INK + '" fill-opacity=".12" stroke="' + INK + '" stroke-width="2"/>' },
+    { id: "stream", name: "Stream and Buffer", layers: ["streams", "water", "buffers", "setback"], sw: '<path d="M2 8H30" stroke="' + WATER + '" stroke-width="3"/>' }
   ];
-  var NA = ["Sanitary sewer lines", "Water lines"];
-  var PILL = { yes: "Yes", no: "No", cond: "Condition", verify: "Verify", na: "Not used" };
-  var KEY = [["lot", "Lot (county tax map)"], ["parcels", "Neighboring parcels (Durham)"], ["front", "Front lot (keeps the house)"], ["rear", "Rear lot"], ["pole", "Pole (driveway strip)"],
-             ["newline", "New lot line (drag)"], ["exist", "Existing house (county outline)"], ["newhouse", "New house (drag; dot rotates)"], ["shed", "Shed or accessory building"],
-             ["buffer", "Stream buffer (100 ft)"], ["fail", "Breaks a rule"]];
+  var KEY = [   // every line style on the map, with its meaning
+    ["lot", "Lot line (county tax map)", '<path d="M2 8H30" stroke="' + INK + '" stroke-width="3"/>'],
+    ["lot", "Neighboring parcel line", '<path d="M2 8H30" stroke="' + INK + '" stroke-opacity=".5" stroke-width="1"/>'],
+    ["split", "New lot line (drag to move)", '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="3" stroke-dasharray="7 4"/>'],
+    ["pole", "Flag pole (driveway strip)", '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="1.6" stroke-dasharray="4 3"/>'],
+    ["split", "New house (drag; the dot rotates it)", '<rect x="6" y="3" width="20" height="10" fill="' + BLUE + '" fill-opacity=".15" stroke="' + BLUE + '" stroke-width="2.5"/>'],
+    ["envelope", "Buildable area for the new house", '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="1.6" stroke-dasharray="2 3"/>'],
+    ["house", "Existing house (county outline)", '<rect x="6" y="3" width="20" height="10" fill="' + INK + '" fill-opacity=".12" stroke="' + INK + '" stroke-width="2"/>'],
+    ["shed", "Shed or accessory building", '<rect x="6" y="3" width="20" height="10" fill="none" stroke="' + INK + '" stroke-width="1.5" stroke-dasharray="4 2"/>'],
+    ["stream", "Stream (mapped line)", '<path d="M2 8H30" stroke="' + WATER + '" stroke-width="3"/>'],
+    ["buffer", "Stream buffer edge", '<path d="M2 8H30" stroke="' + WATER + '" stroke-width="2" stroke-dasharray="7 4"/>'],
+    ["setback", "Building setback, 10 ft outside the buffer", '<path d="M2 8H30" stroke="' + WATER + '" stroke-width="1.4" stroke-dasharray="2 3"/>'],
+    ["fail", "Breaks a rule", '<path d="M2 8H30" stroke="' + RED + '" stroke-width="4"/>']
+  ];
+  function swatch(svg) { return '<svg class="lr-swatch" viewBox="0 0 32 16" aria-hidden="true">' + svg + "</svg>"; }
+  var MORE = [
+    { id: "flood", name: "Flood zones", svc: "PublicServices/Environmental", show: "6" },
+    { id: "contours", name: "Contours (2 ft)", svc: "PublicServices/Environmental", show: "3" },
+    { id: "steep", name: "Steep slopes (25% or more)", svc: "PublicServices/Environmental", show: "9" },
+    { id: "watershed", name: "Watershed protection overlays", svc: "PublicServices/Planning", show: "3" },
+    { id: "historic", name: "Historic districts", svc: "PublicServices/Planning", show: "10,11" },
+    { id: "npo", name: "Neighborhood Protection Overlays", svc: "PublicServices/Planning", show: "0" },
+    { id: "swinfra", name: "Public stormwater pipes and channels", svc: "PublicWorksServices/StormwaterSystem", show: "1,2,4,5,6" }
+  ];
+  var ICON = {
+    pass: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 8.5l3 3 6-7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    fail: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5l7 7M11.5 4.5l-7 7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
+    review: '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v5.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="8" cy="12" r="1.2" fill="currentColor"/></svg>',
+    cond: '<svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="4.5" fill="none" stroke="currentColor" stroke-width="1.8"/></svg>'
+  };
+  var STATUS = { pass: "Meets", fail: "Does Not Meet", review: "Review", cond: "Condition" };
+  function pill(st, text) { return '<span class="lr-st ' + st + '">' + ICON[st] + "<span>" + esc(text || STATUS[st]) + "</span></span>"; }
 
   function mount(root, D, keep) {
     var RU = D.rules, M = D.M, Q = D.quotes, EAST = D.east_is_plus_x;
@@ -542,8 +674,11 @@
     var DET = M.p0 * M.q1 - M.p1 * M.q0;
     var fr = function (lngLat) { var a = lngLat[0] - M.p2, b = lngLat[1] - M.q2; return [(M.q1 * a - M.p1 * b) / DET, (-M.q0 * a + M.p0 * b) / DET]; };
     var LOT = D.lot, LB = bounds(LOT), VYS = LOT.map(function (p) { return p[1]; });
-    var EXIST = D.house, SHEDS = D.sheds, BUF = D.buffers;
+    var EXIST = D.house, SHEDS = D.sheds;
+    var SETG = D.setback.length ? G.union(D.setback.map(function (r) { return G.polygon(r); })) : null;
     var S = keep.S || (keep.S = clone(D.proposed));
+    var std = RU.std, sm = RU.small;
+    var R = function () { return S.mode === "small" ? sm : std; };
     var reduced = function () { return S.poleW < RU.poleStd; };
     var compass = function (side) { return (side === "right") === EAST ? "East" : "West"; };
     function sideX(y, side) { var s = span(LOT, y); return s ? (side === "left" ? s[0] : s[1]) : null; }
@@ -565,20 +700,24 @@
         } return w; } };
     }
     function ge(a, b) { return a >= b - 1e-3; }   // 0.001 ft tolerance for stored-coordinate rounding
+    function envelopeOf(lotRing, all) {            // where the new house can go: inside the yards and outside the buffer setback
+      var g = G.polygon(lotRing).buffer(0), e = all ? G.bufMitre(g, -std.side) : LS.envelope(g, { street_yard: R().street, side: R().side, rear: R().rear }, null);
+      if (e && SETG) e = e.difference(SETG);
+      return e && !e.isEmpty() ? ringsOf(e) : [];
+    }
 
-    // ── the calculation: every number on the report comes from here ─────────────────────────────────────────────
+    // ── the calculation: every number on the page comes from here ───────────────────────────────────────────────
     function calc() {
       var C = { mode: S.mode, rows: [], issues: [], notes: [], fire: [], geo: {} };
-      var ex = EXIST; C.geo.exist = ex;
-      var nh = rect(S.house); C.geo.newHouse = nh;
+      var ex = EXIST, nh = rect(S.house); C.geo.newHouse = nh;
       C.lotArea = area(LOT);
       if (S.mode === "flag") {
         var y1 = S.lineY, P = pole(S.poleW, S.poleSide, y1);
         var below = clip(LOT, "y", y1, false), rearR = clip(LOT, "y", y1, true);
-        var jb = G.polygon(below).buffer(0), jp = G.polygon(P.ring).buffer(0).intersection(jb), jf = jb.difference(jp);   // the pole and front lot, kept inside the lot
+        var jb = G.polygon(below).buffer(0), jp = polysOnly(G.polygon(P.ring).buffer(0).intersection(jb)), jf = polysOnly(jb.difference(jp));   // pole and front lot, kept inside the lot
         C.poleArea = jp.getArea(); C.frontArea = jf.getArea(); C.rearArea = area(rearR);
-        C.flagArea = C.rearArea + C.poleArea; C.poleWidth = S.poleW; C.poleLen = y1 - LB[1];
-        var sp10 = span(LOT, RU.street); C.frontWidth = sp10 ? sp10[1] - sp10[0] - P.hAt(RU.street) : 0;
+        C.flagArea = C.rearArea + C.poleArea; C.poleLen = y1 - LB[1];
+        var spY = span(LOT, std.street); C.frontWidth = spY ? spY[1] - spY[0] - P.hAt(std.street) : 0;
         C.rearWidth = widest(rearR, y1, LB[3]); C.rearDepth = LB[3] - y1;
         var exB = bounds(ex); C.rearYard = y1 - exB[3]; C.gap = polyDist(ex, P.ring);
         var pa = span(LOT, y1), open = S.poleSide === "left" ? [pa[0], pa[0] + P.hAt(y1)] : [pa[1] - P.hAt(y1), pa[1]];
@@ -597,105 +736,130 @@
         C.shedsHouse = SHEDS.some(function (s) { return polyDist(s, nh) === 0; });
         C.geo.pole = ringsOf(jp); C.geo.rear = rearR; C.geo.front = ringsOf(jf);
         C.geo.newLine = [[pa[0], y1], [pa[1], y1]];
+        C.geo.envelope = envelopeOf(rearR, true);
         C.exToNewLines = Math.min(C.rearYard, C.gap);
-        C.newLot = rearR;
+        if (std.total != null) {                     // side yards in total: existing house in the front lot, new house in the rear lot
+          var frs = C.geo.front[0] ? classify(C.geo.front[0]).side : [], g1 = sideGaps(ex, frs);
+          C.exTotal =S.poleSide === "left" ? Math.min(g1[0], C.gap) + g1[1] : g1[0] + Math.min(g1[1], C.gap);
+          var g2 = sideGaps(nh, classify(rearR).side); C.newTotal = C.inRear ? g2[0] + g2[1] : 0;
+        }
         var fp = S.house.w * S.house.d; C.impHouse = fp / C.flagArea * 100; C.impMax = (fp + C.poleArea) / C.flagArea * 100;
-      } else if (S.mode === "side") {
+      } else if (S.mode === "side" || S.mode === "small") {
         var s = S.split, Lft = clip(LOT, "x", s, false), Rgt = clip(LOT, "x", s, true);
         var exOnLeft = ex ? ex.reduce(function (a, p) { return a + p[0] / ex.length; }, 0) < s : true;
         var exLot = exOnLeft ? Lft : Rgt, newLot = exOnLeft ? Rgt : Lft;
         C.lotA = area(exLot); C.lotB = area(newLot);
-        var w10 = function (r) { var q = span(r, RU.street); return q ? q[1] - q[0] : 0; };
-        C.widthA = w10(exLot); C.widthB = w10(newLot);
+        var wY = function (r) { var q = span(r, R().street); return q ? q[1] - q[0] : 0; };
+        C.widthA = wY(exLot); C.widthB = wY(newLot);
         if (ex) { var exB2 = bounds(ex); C.crosses = exB2[0] < s && exB2[2] > s; C.exToSplit = C.crosses ? 0 : Math.min.apply(null, ex.map(function (p) { return Math.abs(p[0] - s); })); }
         else { C.crosses = false; C.exToSplit = Infinity; }
-        var nb = bounds(newLot), st = [], rr = [], sd = [];
-        edges(newLot).forEach(function (e) {
-          var my2 = (e[0][1] + e[1][1]) / 2, horiz = Math.abs(e[1][1] - e[0][1]) < Math.abs(e[1][0] - e[0][0]);
-          if (horiz && my2 < nb[1] + 0.25 * (nb[3] - nb[1])) st.push(e); else if (horiz && my2 > nb[1] + 0.75 * (nb[3] - nb[1])) rr.push(e); else sd.push(e);
-        });
+        var ce = classify(newLot);
         C.inNew = nh.every(function (p) { return inside(p, newLot); }) && edgesDist(edges(nh), edges(newLot)) > 0;
-        C.nStreet = C.inNew ? edgesDist(edges(nh), st) : 0; C.nSide = C.inNew ? edgesDist(edges(nh), sd) : 0; C.nRear = C.inNew ? edgesDist(edges(nh), rr) : 0;
+        C.nStreet = C.inNew ? edgesDist(edges(nh), ce.street) : 0; C.nSide = C.inNew ? edgesDist(edges(nh), ce.side) : 0; C.nRear = C.inNew ? edgesDist(edges(nh), ce.rear) : 0;
         C.newToLines = Math.min(C.nStreet, C.nSide, C.nRear);
+        if (R().total != null) {
+          var gA = ex && !C.crosses ? sideGaps(ex, classify(exLot).side) : null, gB = sideGaps(nh, ce.side);
+          C.exTotal = gA ? gA[0] + gA[1] : null; C.newTotal = C.inNew ? gB[0] + gB[1] : 0;
+        }
         C.shedsHouse = SHEDS.some(function (q) { return polyDist(q, nh) === 0; });
         C.shedsLine = SHEDS.some(function (q) { var b = bounds(q); return b[0] < s && b[2] > s; });
         C.geo.lotA = exLot; C.geo.lotB = newLot; C.geo.split = [[s, LB[1] - 2], [s, LB[3] + 2]];
-        C.exToNewLines = C.exToSplit; C.newLot = newLot;
+        C.geo.envelope = envelopeOf(newLot, false);
+        C.exToNewLines = C.exToSplit;
         C.impHouse = S.house.w * S.house.d / C.lotB * 100; C.impMax = C.impHouse;
       }
       if (S.mode !== "none") rows(C);
       return C;
     }
-    var T = "Sec. 7.1.2B dimensional table for single family detached houses. RU-5 column, as published: ";
     function row(C, id, req, sec, need, have, status, why, quote) {
       C.rows.push({ id: id, req: req, sec: sec, need: need, have: have, status: status, why: why || "", quote: quote || "" });
-      if (status === "no") C.issues.push(why);
+      if (status === "fail") C.issues.push(why);
     }
     function rows(C) {
-      var q = function (id) { return Q[id] ? "“" + Q[id].q + "”" : ""; }, s = function (id, d) { return (Q[id] || {}).s || d; };
-      var Am = RU.minArea, Wm = RU.minWidth, tierName = cap1(String(RU.tier || "unknown").toLowerCase());
+      var q = function (id) { return Q[id] ? "“" + Q[id].q + "”" : ""; }, src = function (r) { return r && Q[r.id] ? "“" + Q[r.id].q + "”" : ""; };
+      var ok = function (b) { return b ? "pass" : "fail"; }, Rn = R(), d = RU.district;
+      var tbl = function (r) { return d === "RR" ? "Sec. 6.2.1A table: " + src(r) : "Sec. 7.1.2B table, " + (d === "RU-5" || d === "RU-5(2)" ? "RU-5 and RU-5(2)" : d) + " column: " + src(r); };
+      var secOf = function (r) { return r && r.section ? r.section : ""; };
       if (C.mode === "flag") {
-        row(C, "fa", "Lot area, front lot", "Sec. 7.1.2B", f0(Am) + " sf minimum", f0(C.frontArea) + " sf", ge(C.frontArea, Am) ? "yes" : "no", "Front lot " + f0(C.frontArea) + " sf, " + f0(Am) + " sf required", T + q("min_lot_area") + ". The RU-5 value is " + f0(Am) + ".");
-        row(C, "ra", "Lot area, rear (flag) lot", "Sec. 7.1.2B", f0(Am) + " sf minimum", f0(C.rearArea) + " sf without the pole (" + f0(C.flagArea) + " sf with it)", ge(C.rearArea, Am) ? "yes" : "no", "Rear lot " + f0(C.rearArea) + " sf, " + f0(Am) + " sf required", T + q("min_lot_area") + ". The RU-5 value is " + f0(Am) + ".");
-        row(C, "rw", "Lot width, rear lot", "Sec. 7.1.2B", Wm + " ft minimum", f1(C.rearWidth) + " ft", ge(C.rearWidth, Wm) ? "yes" : "no", "Rear lot width " + f1(C.rearWidth) + " ft, " + Wm + " ft required", T + q("min_lot_width") + ". The RU-5 value is " + Wm + " (the “2” after 100 is a footnote mark).");
-        row(C, "ps", "Flag pole width, standard", s("flag_pole_standard"), RU.poleStd + " ft minimum", reduced() ? "Not used; the reduced pole option is selected" : S.poleW + " ft", reduced() ? "na" : "yes", "", q("flag_pole_standard"));
-        row(C, "pr", "Flag pole width, reduced option", s("flag_pole_reduced"), RU.poleRed + " ft minimum; Urban Tier, or RU / RS-M zoning in the Suburban Tier", reduced() ? S.poleW + " ft; the lot is in the " + tierName + " Tier" : "Not used", reduced() ? (RU.reducedOk ? "yes" : "no") : "na", "The reduced pole is only allowed in the Urban Tier (or RU / RS-M in the Suburban Tier)", q("flag_pole_reduced"));
-        var fw = reduced() ? RU.frontFlag : Wm;
-        row(C, "fw", "Remaining front lot width", reduced() ? s("flag_remaining_lot_width") : "Sec. 7.1.2B", fw + " ft minimum", f1(C.frontWidth) + " ft, measured " + RU.street + " ft back from the street", ge(C.frontWidth, fw) ? "yes" : "no", "Front lot width " + f1(C.frontWidth) + " ft, " + fw + " ft required", reduced() ? q("flag_remaining_lot_width") : T + q("min_lot_width") + ".");
-        row(C, "ry", "Rear yard behind the existing house", "Sec. 7.1.2B", RU.rear + " ft minimum", f1(C.rearYard) + " ft", ge(C.rearYard, RU.rear) ? "yes" : "no", "Rear yard " + f1(C.rearYard) + " ft, " + RU.rear + " ft required", T + q("rear_yard") + ". The RU-5 value is " + RU.rear + ".");
-        row(C, "sy", "Side yard, existing house to the pole", "Sec. 7.1.2B", RU.side + " ft minimum", C.gap > 0 ? f1(C.gap) + " ft" : "The pole runs into the house", ge(C.gap, RU.side) ? "yes" : "no", C.gap > 0 ? "Side yard " + f1(C.gap) + " ft, " + RU.side + " ft required" : "The pole overlaps the existing house", T + q("side_yard") + ". The RU-5 value is " + RU.side + ".");
-        row(C, "fs", "Side yards on the flag lot", s("flag_lot_side_yards"), "Every lot line is a side yard: " + RU.side + " ft minimum", C.inRear ? "New house " + f1(C.newSetback) + " ft from the nearest line" : "The new house is not inside the rear lot", C.inRear && ge(C.newSetback, RU.side) ? "yes" : "no", C.inRear ? "New house " + f1(C.newSetback) + " ft from a lot line, " + RU.side + " ft required" : "The new house must sit inside the rear lot", q("flag_lot_side_yards"));
-        if (reduced()) {
-          row(C, "cap", "House size cap with a reduced pole", s("reduced_pole_house_cap"), f0(RU.cap) + " heated sf maximum; lesser of " + RU.capStories + " stories or " + RU.capHeight + " ft", f0(S.heated) + " heated sf, " + S.stories + " " + (S.stories === 1 ? "story" : "stories") + ", " + S.height + " ft", "yes", "", q("reduced_pole_house_cap"));
-          row(C, "plat", "Recorded plat note", s("plat_note"), "Plat must state the house size limit", "To be added when the plat is recorded", "cond", "", q("plat_note"));
-          row(C, "sus", "Sustainable feature", s("sustainable_feature"), "One approved feature (for example a ribbon driveway, solar, spray foam insulation, WaterSense fixtures)", "Not chosen yet", "cond", "", q("sustainable_feature").replace(/ [123],/g, ","));
-        } else {
-          row(C, "cap", "House size cap with a reduced pole", s("reduced_pole_house_cap"), "Applies only to poles under " + RU.poleStd + " ft", "Not used with a " + S.poleW + " ft pole", "na", "", q("reduced_pole_house_cap"));
+        var Am = std.area, Wm = std.width;
+        row(C, "fa", "Lot area, front lot", secOf(std.src.area), sf(Am) + " minimum", sf(C.frontArea), ok(ge(C.frontArea, Am)), "Front lot is " + sf(C.frontArea) + "; " + sf(Am) + " required", tbl(std.src.area));
+        row(C, "ra", "Lot area, rear lot", secOf(std.src.area), sf(Am) + " minimum", sf(C.rearArea) + " (" + sf(C.flagArea) + " with the pole)", ok(ge(C.rearArea, Am)), "Rear lot is " + sf(C.rearArea) + "; " + sf(Am) + " required", tbl(std.src.area));
+        row(C, "rw", "Lot width, rear lot", secOf(std.src.width), ft(Wm) + " minimum", f1(C.rearWidth) + " ft", ok(ge(C.rearWidth, Wm)), "Rear lot is " + f1(C.rearWidth) + " ft wide; " + ft(Wm) + " required", tbl(std.src.width));
+        if (reduced()) row(C, "pr", "Flag pole width, reduced option", (Q.flag_pole_reduced || {}).s || "Sec. 6.12.5A.2", RU.poleRed + " ft minimum in the Urban Tier, or with RU or RS-M zoning in the Suburban Tier", S.poleW + " ft in the " + tierName(RU.tier) + " Tier", ok(RU.reducedOk), "A 12 ft pole is allowed only in the Urban Tier, or with RU or RS-M zoning in the Suburban Tier", q("flag_pole_reduced"));
+        else row(C, "ps", "Flag pole width", (Q.flag_pole_standard || {}).s || "Sec. 6.12.5A.1", RU.poleStd + " ft minimum", S.poleW + " ft", ok(S.poleW >= RU.poleStd), "Pole is " + S.poleW + " ft; " + RU.poleStd + " ft required", q("flag_pole_standard"));
+        var fw = reduced() ? RU.frontFlag : (std.flagFront != null ? std.flagFront : Wm);
+        var fwSec = reduced() ? ((Q.flag_remaining_lot_width || {}).s || "Sec. 6.12.5A.2b") : std.flagFront != null ? "Sec. 7.1.2B, note 2" : secOf(std.src.width);
+        row(C, "fw", "Lot width, front lot", fwSec, ft(fw) + " minimum", f1(C.frontWidth) + " ft at the street yard line", ok(ge(C.frontWidth, fw)), "Front lot is " + f1(C.frontWidth) + " ft wide; " + ft(fw) + " required",
+          reduced() ? q("flag_remaining_lot_width") : std.flagFront != null ? src(std.src.flagFront) : tbl(std.src.width));
+        row(C, "ry", "Rear yard, existing house", secOf(std.src.rear), ft(std.rear) + " minimum", f1(C.rearYard) + " ft", ok(ge(C.rearYard, std.rear)), "Rear yard is " + f1(C.rearYard) + " ft; " + ft(std.rear) + " required", tbl(std.src.rear));
+        row(C, "sy", "Side yard, existing house to the pole", secOf(std.src.side), ft(std.side) + " minimum", C.gap > 0 ? f1(C.gap) + " ft" : "The pole runs into the house", ok(ge(C.gap, std.side)), C.gap > 0 ? "Side yard is " + f1(C.gap) + " ft; " + ft(std.side) + " required" : "The pole overlaps the existing house", tbl(std.src.side));
+        row(C, "fs", "Yards on the flag lot (every line is a side yard)", (Q.flag_lot_side_yards || {}).s || "Sec. 6.12.5B", ft(std.side) + " minimum from every line", C.inRear ? f1(C.newSetback) + " ft to the nearest line" : "The new house is outside the rear lot", ok(C.inRear && ge(C.newSetback, std.side)),
+          C.inRear ? "New house is " + f1(C.newSetback) + " ft from a lot line; " + ft(std.side) + " required" : "The new house must sit inside the rear lot", q("flag_lot_side_yards"));
+        if (std.total != null) {
+          row(C, "st1", "Side yards in total, existing house", secOf(std.src.total), ft(std.total) + " minimum", f1(C.exTotal) + " ft", ok(ge(C.exTotal, std.total)), "Existing house side yards total " + f1(C.exTotal) + " ft; " + ft(std.total) + " required", tbl(std.src.total));
+          row(C, "st2", "Side yards in total, new house", secOf(std.src.total), ft(std.total) + " minimum", C.inRear ? f1(C.newTotal) + " ft" : "Outside the rear lot", ok(C.inRear && ge(C.newTotal, std.total)), "New house side yards total " + f1(C.newTotal) + " ft; " + ft(std.total) + " required", tbl(std.src.total));
         }
-        row(C, "drv", "Shared driveway agreement", s("shared_driveway"), "Recorded shared access agreement if a driveway is shared", S.shared ? "Shared: an agreement is required, and the front lot's driveway must be new or relocated" : "Not shared: the front house's parking must move out of the pole", "cond", "", q("shared_driveway"));
+        if (reduced()) {
+          row(C, "cap", "House size with a reduced pole", (Q.reduced_pole_house_cap || {}).s || "Sec. 6.12.5A.2a", f0(RU.cap) + " heated sf maximum; 2 stories or 32 ft, whichever is less", f0(S.heated) + " heated sf, " + S.stories + (S.stories === 1 ? " story, " : " stories, ") + S.height + " ft", "pass", "", q("reduced_pole_house_cap"));
+          row(C, "plat", "House size note on the recorded plat", (Q.plat_note || {}).s || "Sec. 6.12.5A.2a(1)", "Required", "Added when the plat is recorded", "cond", "", q("plat_note"));
+          row(C, "sus", "Sustainable feature", (Q.sustainable_feature || {}).s || "Sec. 6.12.5A.2c", "One approved feature, such as a ribbon driveway or solar panels", "Chosen during design", "cond", "", q("sustainable_feature").replace(/ [123],/g, ","));
+        }
+        row(C, "drv", "Shared driveway agreement", (Q.shared_driveway || {}).s || "Sec. 6.12.5D", "Recorded agreement if the driveway is shared", S.shared ? "Shared; the front lot's driveway must be new or relocated" : "Not shared; the front house parks outside the pole", "cond", "", q("shared_driveway"));
       } else {
-        row(C, "la", "Lot area, lot with the existing house", "Sec. 7.1.2B", f0(Am) + " sf minimum", f0(C.lotA) + " sf", ge(C.lotA, Am) ? "yes" : "no", "Existing house lot " + f0(C.lotA) + " sf, " + f0(Am) + " sf required", T + q("min_lot_area") + ". The RU-5 value is " + f0(Am) + ".");
-        row(C, "lb", "Lot area, new lot", "Sec. 7.1.2B", f0(Am) + " sf minimum", f0(C.lotB) + " sf", ge(C.lotB, Am) ? "yes" : "no", "New lot " + f0(C.lotB) + " sf, " + f0(Am) + " sf required", T + q("min_lot_area") + ". The RU-5 value is " + f0(Am) + ".");
-        row(C, "wa", "Lot width, lot with the existing house", "Sec. 7.1.2B", Wm + " ft minimum", f1(C.widthA) + " ft", ge(C.widthA, Wm) ? "yes" : "no", "Existing house lot width " + f1(C.widthA) + " ft, " + Wm + " ft required", T + q("min_lot_width") + ". The RU-5 value is " + Wm + ".");
-        row(C, "wb", "Lot width, new lot", "Sec. 7.1.2B", Wm + " ft minimum", f1(C.widthB) + " ft", ge(C.widthB, Wm) ? "yes" : "no", "New lot width " + f1(C.widthB) + " ft, " + Wm + " ft required", T + q("min_lot_width") + ". The RU-5 value is " + Wm + ".");
-        if (EXIST) row(C, "xs", "Side yard, existing house to the new line", "Sec. 7.1.2B", RU.side + " ft minimum", C.crosses ? "The new line runs through the house" : f1(C.exToSplit) + " ft", !C.crosses && ge(C.exToSplit, RU.side) ? "yes" : "no", C.crosses ? "The new lot line runs through the existing house" : "Side yard " + f1(C.exToSplit) + " ft, " + RU.side + " ft required", T + q("side_yard") + ". The RU-5 value is " + RU.side + ".");
-        var ok = C.inNew && ge(C.nStreet, RU.street) && ge(C.nSide, RU.side) && ge(C.nRear, RU.rear);
-        row(C, "ns", "New house yards (street / side / rear)", "Sec. 7.1.2B", RU.street + " / " + RU.side + " / " + RU.rear + " ft minimum", C.inNew ? f1(C.nStreet) + " / " + f1(C.nSide) + " / " + f1(C.nRear) + " ft" : "The new house is not inside the new lot", ok ? "yes" : "no",
-          !C.inNew ? "The new house must sit inside the new lot" : (C.nStreet < RU.street ? "Street yard " + f1(C.nStreet) + " ft, " + RU.street + " ft required" : C.nSide < RU.side ? "Side yard " + f1(C.nSide) + " ft, " + RU.side + " ft required" : "Rear yard " + f1(C.nRear) + " ft, " + RU.rear + " ft required"),
-          T + q("street_yard") + " / " + q("side_yard") + " / " + q("rear_yard") + ".");
+        var sml = S.mode === "small", nA = EXIST ? "lot with the existing house" : "first lot", nB = EXIST ? "new lot" : "second lot", NA = cap1(nA), NB = cap1(nB);
+        var srcS = function (k) { return sml ? q("small_lot_" + { area: "min_area", width: "min_width", street: "street_yard", side: "side_yard", rear: "rear_yard" }[k]) : tbl(std.src[k]); };
+        var secS = function (k) { return sml ? "Sec. 7.1.2C.2" : secOf(std.src[k]); };
+        row(C, "la", "Lot area, " + nA, secS("area"), sf(Rn.area) + " minimum", sf(C.lotA), ok(ge(C.lotA, Rn.area)), NA + " is " + sf(C.lotA) + "; " + sf(Rn.area) + " required", srcS("area"));
+        row(C, "lb", "Lot area, " + nB, secS("area"), sf(Rn.area) + " minimum", sf(C.lotB), ok(ge(C.lotB, Rn.area)), NB + " is " + sf(C.lotB) + "; " + sf(Rn.area) + " required", srcS("area"));
+        row(C, "wa", "Lot width, " + nA, secS("width"), ft(Rn.width) + " minimum", f1(C.widthA) + " ft", ok(ge(C.widthA, Rn.width)), NA + " is " + f1(C.widthA) + " ft wide; " + ft(Rn.width) + " required", srcS("width"));
+        row(C, "wb", "Lot width, " + nB, secS("width"), ft(Rn.width) + " minimum", f1(C.widthB) + " ft", ok(ge(C.widthB, Rn.width)), NB + " is " + f1(C.widthB) + " ft wide; " + ft(Rn.width) + " required", srcS("width"));
+        if (EXIST) row(C, "xs", "Side yard, existing house to the new line", secS("side"), ft(Rn.side) + " minimum", C.crosses ? "The new line runs through the house" : f1(C.exToSplit) + " ft", ok(!C.crosses && ge(C.exToSplit, Rn.side)), C.crosses ? "The new lot line runs through the existing house" : "Side yard is " + f1(C.exToSplit) + " ft; " + ft(Rn.side) + " required", srcS("side"));
+        var yok = C.inNew && ge(C.nStreet, Rn.street) && ge(C.nSide, Rn.side) && ge(C.nRear, Rn.rear);
+        row(C, "ns", "Yards, new house (street, side, rear)", secS("street"), Rn.street + ", " + Rn.side + " and " + Rn.rear + " ft minimum", C.inNew ? f1(C.nStreet) + ", " + f1(C.nSide) + " and " + f1(C.nRear) + " ft" : "The new house is outside the " + nB, ok(yok),
+          !C.inNew ? "The new house must sit inside the " + nB : (C.nStreet < Rn.street ? "Street yard is " + f1(C.nStreet) + " ft; " + ft(Rn.street) + " required" : C.nSide < Rn.side ? "Side yard is " + f1(C.nSide) + " ft; " + ft(Rn.side) + " required" : "Rear yard is " + f1(C.nRear) + " ft; " + ft(Rn.rear) + " required"),
+          sml ? q("small_lot_street_yard") + " " + q("small_lot_side_yard") + " " + q("small_lot_rear_yard") : tbl(std.src.street) + " " + src(std.src.side) + " " + src(std.src.rear));
+        if (Rn.total != null) {
+          if (C.exTotal != null) row(C, "st1", "Side yards in total, existing house", secOf(std.src.total), ft(Rn.total) + " minimum", f1(C.exTotal) + " ft", ok(ge(C.exTotal, Rn.total)), "Existing house side yards total " + f1(C.exTotal) + " ft; " + ft(Rn.total) + " required", tbl(std.src.total));
+          row(C, "st2", "Side yards in total, new house", secOf(std.src.total), ft(Rn.total) + " minimum", C.inNew ? f1(C.newTotal) + " ft" : "Outside the " + nB, ok(C.inNew && ge(C.newTotal, Rn.total)), "New house side yards total " + f1(C.newTotal) + " ft; " + ft(Rn.total) + " required", tbl(std.src.total));
+        }
+        if (sml) {
+          var fp = S.house.w * S.house.d;
+          row(C, "smf", "House footprint, Small Lot Option", (Q.small_lot_footprint_cap || {}).s || "Sec. 7.1.2C.3", f0(sm.footprint) + " sf maximum", sf(fp), ok(fp <= sm.footprint), "Footprint is " + sf(fp) + "; " + f0(sm.footprint) + " sf allowed", q("small_lot_footprint_cap"));
+          row(C, "smh", "Heated area and height, Small Lot Option", (Q.small_lot_house_cap || {}).s || "Sec. 7.1.2C.3", f0(sm.heated) + " heated sf maximum; 2 stories or 32 ft, whichever is less", f0(S.heated) + " heated sf, " + S.stories + (S.stories === 1 ? " story, " : " stories, ") + S.height + " ft", ok(S.heated <= sm.heated && S.stories <= 2 && S.height <= 32), "The house is larger than the Small Lot Option allows", q("small_lot_house_cap"));
+          row(C, "smp", "Small Lot Option noted on the recorded plat", (Q.small_lot_plat || {}).s || "Sec. 7.1.2C.5", "Required", "Added when the plat is recorded", "cond", "", q("small_lot_plat"));
+          row(C, "smt", "Trees and a sustainable feature", "Sec. 7.1.2C.4", "One canopy and one understory tree, plus one approved sustainable feature", "Chosen during design", "cond", "", q("small_lot_trees") + " " + q("sustainable_feature").replace(/ [123],/g, ","));
+        }
       }
-      if (BUF.length) {
-        var hit = BUF.some(function (b) { return polyDist(b, C.geo.newHouse) === 0; });
-        row(C, "buf", "Stream buffer", "Sec. 8.5.4B", "No new house inside a stream buffer (" + BUFFER_FT + " ft drawn; plus a 10 ft setback)", hit ? "The new house is inside the drawn buffer" : "Outside the drawn buffer", hit ? "no" : "verify", "The new house is inside a mapped stream buffer", q("stream_buffer_table") + " " + q("stream_buffer_measure"));
+      if (SETG && D.site.setback_on_lot > 1) {
+        var hg = G.polygon(C.geo.newHouse), dd = hg.distance(SETG), inBuf = hg.intersects(SETG);
+        var bw = D.site.buffer;
+        row(C, "buf", "New house outside the stream buffer and setback", "Sec. 8.5.4 and 8.5.9C", bw.w + " ft buffer plus a 10 ft setback", inBuf ? "Inside the buffer or setback" : f1(dd) + " ft clear", inBuf ? "fail" : "pass", "The new house is inside the stream buffer or its 10 ft setback",
+          q("stream_buffer_measure") + " " + q("buffer_setback"));
       }
       var wsc = D.site.watershed_code;
-      if (wsc) {
-        var fjb = /^(F\/J-B|E-B)/.test(wsc);
-        var imp = fjb ? (C.impMax <= 24 ? "yes" : C.impMax <= 70 ? "verify" : "no") : "verify";
-        row(C, "imp", "Impervious surface (" + D.site.watershed + ")", "Sec. 8.7.2B", fjb ? "24% (low density option) or 70% (high density option)" : "See the Sec. 8.7.2B table for " + wsc,
-          C.mode === "flag" ? f1(C.impHouse) + "% for the house alone; up to " + f1(C.impMax) + "% if the whole pole is paved" : f1(C.impHouse) + "% for the house alone (driveway not drawn)",
-          imp, "Impervious " + f1(C.impMax) + "%, over the 70% limit", q("watershed_impervious") + (fjb ? " The table row: " + q("watershed_fjb_eb_limits") + " " + q("watershed_stormwater_exempt") : ""));
+      if (wsc && /^(F\/J-B|E-B)/.test(wsc)) {
+        var imp = C.impMax <= 24 ? "pass" : C.impMax <= 70 ? "review" : "fail";
+        row(C, "imp", "Impervious surface, " + wsc + " watershed overlay", "Sec. 8.7.2B", "24% (low density) or 70% (high density)",
+          C.mode === "flag" ? f1(C.impHouse) + "% for the house; up to " + f1(C.impMax) + "% with a paved pole" : f1(C.impHouse) + "% for the house",
+          imp, "Impervious surface would be " + f1(C.impMax) + "%, over the 70% limit", q("watershed_impervious") + " " + q("watershed_fjb_eb_limits"));
       }
-      if (C.newToLines <= 5.0 + 1e-9) C.fire.push("New house " + f1(C.newToLines) + " ft from a lot line");
-      if (EXIST && C.exToNewLines <= 5.0 + 1e-9) C.fire.push("Existing house " + f1(Math.max(0, C.exToNewLines)) + " ft from a new lot line");
-      if (C.fire.length) row(C, "fire", "Fire separation (building code, not UDO)", "NC Residential Code R302.1", "Walls within 5 ft of a lot line", C.fire.join("; "), "verify", "", "Fire-rated wall required (NC Residential Code R302.1), verify with designer.");
-      if (C.shedsPole) C.notes.push("A shed or accessory building sits in the pole's path and would need removal.");
-      if (C.shedsHouse) C.notes.push("A shed or accessory building overlaps the new house and would need removal.");
-      if (C.shedsLine) C.notes.push("A shed or accessory building sits on the new lot line and would need removal.");
-      if (D.corner) C.notes.push("Corner lot: the site plan measures yards from " + "the street along the bottom of the plan; confirm the street yards with Planning.");
-      if (S.heated > S.house.w * S.house.d * S.stories) C.notes.push("Heated area is larger than the footprint times the stories; check the design (verify with designer).");
+      if (C.newToLines <= 5.0 + 1e-9) C.fire.push("new house " + f1(C.newToLines) + " ft from a lot line");
+      if (EXIST && C.exToNewLines <= 5.0 + 1e-9) C.fire.push("existing house " + f1(Math.max(0, C.exToNewLines)) + " ft from a new lot line");
+      if (C.fire.length) row(C, "fire", "Fire separation (building code)", "NC Residential Code R302.1", "Walls within 5 ft of a lot line need a fire rating", cap1(C.fire.join("; ")), "review", "", "");
+      if (C.shedsPole) C.notes.push("A shed or accessory building sits in the pole's path and would need to be removed.");
+      if (C.shedsHouse) C.notes.push("A shed or accessory building overlaps the new house and would need to be removed.");
+      if (C.shedsLine) C.notes.push("A shed or accessory building sits on the new lot line and would need to be removed.");
     }
 
     // ── map ────────────────────────────────────────────────────────────────────────────────────────────────────────
     var W2 = W + "/", EXPORT = "/MapServer/export?bboxSR=3857&imageSR=3857&format=png32&transparent=true&dpi=96&f=image&layers=show:";
     var mapEl = $("#lr-map");
     var map = new SvgMap(mapEl, {
-      minZoom: 14, maxZoom: 22, base: keep.base || "street",
-      bases: { street: { url: null, attribution: "Street map: City of Durham buildings, pavement and roads" },
-               aerial: { url: W2 + "Rasters/Ortho2025/MapServer/tile/{z}/{y}/{x}", maxzoom: 20, attribution: "2025 aerial: City of Durham" } },
-      overlays: [{ id: "base-imp", url: W2 + "CachedServices/Impervious_Surfaces" + EXPORT + "0", visible: true, base: true },
-                 { id: "base-roads", url: W2 + "CartographicServices/Roads" + EXPORT + "0", visible: true, base: true }]
-        .concat(LAYERS.filter(function (L) { return !L.vector; }).map(function (L) { return { id: "r-" + L.id, url: W2 + L.svc + EXPORT + L.show, visible: false }; })),
+      minZoom: 14, maxZoom: 22, base: UI.base,
+      bases: { street: { url: null, attribution: "Street map: City of Durham" }, aerial: { url: W2 + "Rasters/Ortho2025/MapServer/tile/{z}/{y}/{x}", maxzoom: 20, attribution: "2025 aerial: City of Durham" } },
+      overlays: [{ id: "base-imp", url: W2 + "CachedServices/Impervious_Surfaces" + EXPORT + "0", visible: UI.base !== "aerial", base: true },
+                 { id: "base-roads", url: W2 + "CartographicServices/Roads" + EXPORT + "0", visible: UI.base !== "aerial", base: true }]
+        .concat(MORE.map(function (L) { return { id: "r-" + L.id, url: W2 + L.svc + EXPORT + L.show, visible: false }; })),
       cursors: { move: "move", rot: "crosshair", line: "ns-resize", split: "ew-resize" },
       onDragStart: function (k, lngLat) { dragStart(k, lngLat); }, onDrag: function (lngLat) { dragMove(lngLat); }, onDragEnd: function () { drag = null; }
     });
@@ -704,64 +868,80 @@
     function poly(r, props) { var c = r.map(ll); c.push(c[0]); return { type: "Feature", properties: props || {}, geometry: { type: "Polygon", coordinates: [c] } }; }
     function line(pts, props) { return { type: "Feature", properties: props || {}, geometry: { type: "LineString", coordinates: pts.map(ll) } }; }
     function pt(p, props) { return { type: "Feature", properties: props || {}, geometry: { type: "Point", coordinates: ll(p) } }; }
-    [["buffers", "buffers", "fill", { color: "#0ea5e9", opacity: 0.18, outline: "#0284c7" }, true],
-     ["bldgs", "bldgs", "line", { color: "#334155", width: 1.2, dash: "4 2" }, false],
-     ["parcels", "parcels", "line", { color: "#7c2d12", width: 1.4, opacity: 0.9 }],
-     ["front", "front", "fill", { color: "#3b82f6", opacity: 0.2 }], ["rear", "rear", "fill", { color: "#16a34a", opacity: 0.22 }],
-     ["lots", "lots", "fill", { color: "prop", opacity: 0.2 }], ["pole", "pole", "fill", { color: "#f59e0b", opacity: 0.45, outline: "#d97706", width: 2 }],
-     ["fail", "fail", "line", { color: "#dc2626", width: 4 }], ["lot", "lot", "line", { color: "#facc15", width: 3.5 }],
-     ["exist", "exist", "fill", { color: "#334155", opacity: 0.12, outline: "#0f172a", width: 2 }],
-     ["sheds", "sheds", "fill", { color: "#ef4444", opacity: 0.1, outline: "#ef4444", width: 2, dash: "5 3" }],
-     ["newline", "newline", "line", { color: "#dc2626", width: 4, dash: "10 6" }], ["newline-hit", "newline", "line", { color: "#000", width: 22, opacity: 0.001 }, true, "line"],
-     ["split", "split", "line", { color: "#dc2626", width: 4, dash: "10 6" }], ["split-hit", "split", "line", { color: "#000", width: 22, opacity: 0.001 }, true, "split"],
-     ["newhouse", "newhouse", "fill", { color: "prop", opacity: 0.3, outline: "prop", width: 2.5 }, true, "move"],
-     ["dims", "dims", "line", { color: "#0f172a", width: 1.6 }],
-     ["handle", "handle", "circle", { color: "#7c3aed", fill: "#fff", radius: 8, width: 3 }, true, "rot"]
-    ].forEach(function (a) { map.addLayer({ id: a[0], source: a[1], type: a[2], paint: a[3], visible: a[4] !== false, drag: a[5] }); });
+    [["parcels", "parcels", "line", { color: INK, width: 1, opacity: 0.5 }],
+     ["water", "water", "fill", { color: WATER, opacity: 0.18, outline: WATER, width: 1.5 }],
+     ["buffers", "buffers", "fill", { color: WATER, opacity: 0.07, outline: WATER, width: 2, dash: "8 5" }],
+     ["setback", "setback", "line", { color: WATER, width: 1.4, dash: "2 4" }],
+     ["streams", "streams", "line", { color: WATER, width: 3, casing: true }],
+     ["bldgs", "bldgs", "line", { color: INK, width: 1, opacity: 0.45 }],
+     ["envelope", "envelope", "fill", { color: BLUE, opacity: 0.05, outline: BLUE, width: 1.6, dash: "2 3" }],
+     ["exist", "exist", "fill", { color: INK, opacity: 0.12, outline: INK, width: 2 }],
+     ["sheds", "sheds", "fill", { color: INK, opacity: 0.04, outline: INK, width: 1.5, dash: "5 3" }],
+     ["pole", "pole", "fill", { color: BLUE, opacity: 0.06, outline: BLUE, width: 1.6, dash: "4 3" }],
+     ["lot", "lot", "line", { color: INK, width: 3, casing: true }],
+     ["fail", "fail", "line", { color: RED, width: 4, casing: true }],
+     ["newline", "newline", "line", { color: BLUE, width: 3.5, dash: "10 6", casing: true }], ["newline-hit", "newline", "line", { color: "#000", width: 22, opacity: 0.001 }, true, "line"],
+     ["split", "split", "line", { color: BLUE, width: 3.5, dash: "10 6", casing: true }], ["split-hit", "split", "line", { color: "#000", width: 22, opacity: 0.001 }, true, "split"],
+     ["newhouse", "newhouse", "fill", { color: "prop", opacity: 0.15, outline: "prop", width: 2.5 }, true, "move"],
+     ["dims", "dims", "line", { color: INK, width: 1.4, casing: true }],
+     ["handle", "handle", "circle", { color: BLUE, fill: "#fff", radius: 7, width: 3 }, true, "rot"]
+    ].forEach(function (a) { map.addLayer({ id: a[0], source: a[1], type: a[2], paint: a[3], visible: true, drag: a[5] }); });
     function bboxLL(r, pd) {
       var b = bounds(r), c = [[b[0] - pd, b[1] - pd], [b[2] + pd, b[1] - pd], [b[2] + pd, b[3] + pd], [b[0] - pd, b[3] + pd]].map(ll);
       var xs = c.map(function (p) { return p[0]; }), ys = c.map(function (p) { return p[1]; });
       return [[Math.min.apply(null, xs), Math.min.apply(null, ys)], [Math.max.apply(null, xs), Math.max.apply(null, ys)]];
     }
-    // Durham's parcel layer (as Durham's own server gave it, in lon/lat) vs the outline we measure
+    // Durham's parcel layer (as Durham's own server gave it, in lon/lat) vs the outline measured here
     (function () {
       map.setData("parcels", D.parcels);
       var el = $("#lr-parcel-badge"), me = (D.parcels.features || []).filter(function (f) { return f.properties.PIN === D.parcel.pin; })[0];
-      if (!me) { el.className = "lr-badge amber"; el.textContent = "Durham's parcel layer could not be checked against the lot outline."; return; }
+      if (!me) { if (el) el.remove(); return; }
       var pts = me.geometry.coordinates[0].map(fr);
       var d1 = Math.max.apply(null, pts.map(function (p) { return Math.min.apply(null, edges(LOT).map(function (e) { return ptSeg(p, e[0], e[1]); })); }));
       var d2 = Math.max.apply(null, LOT.map(function (p) { return Math.min.apply(null, edges(pts).map(function (e) { return ptSeg(p, e[0], e[1]); })); }));
       var dd = Math.max(d1, d2);
-      el.className = "lr-badge " + (dd < 0.5 ? "green" : "red");
-      el.textContent = dd < 0.5 ? "Lot outline matches Durham's live parcel layer (largest difference " + (dd * 12).toFixed(2) + " in)." : "Lot outline differs from Durham's live parcel layer by " + f1(dd) + " ft. Do not rely on this drawing.";
+      el.className = "lr-mapnote " + (dd < 0.5 ? "ok" : "bad");
+      el.textContent = dd < 0.5 ? "Lot outline matches Durham's parcel layer to " + (dd * 12).toFixed(2) + " in." : "Lot outline differs from Durham's parcel layer by " + f1(dd) + " ft. Do not rely on this drawing.";
     })();
-
-    var drag = null, MEAS = !!keep.meas;
+    map.setData("streams", fc(D.streams.map(function (c) { return line(c); })));
+    map.setData("water", fc(D.water.map(function (r) { return poly(r); })));
+    map.setData("buffers", fc(D.buffers.map(function (r) { return poly(r); })));
+    map.setData("setback", fc(D.setback.map(function (r) { var c = r.slice(); c.push(r[0]); return line(c); })));
+    map.setData("lot", fc([poly(LOT)]));
+    map.setData("exist", fc(EXIST ? [poly(EXIST)] : []));
+    map.setData("sheds", fc(SHEDS.map(function (r) { return poly(r); })));
+    map.setData("bldgs", fc(D.bldgs.map(function (r) { return poly(r); })));
+    function applyLayers() {
+      GROUPS.forEach(function (g) { g.layers.forEach(function (id) { map.setVisible(id, !!UI[g.id]); }); });
+      $$("[data-lr-layer]").forEach(function (b) { b.setAttribute("aria-pressed", String(!!UI[b.getAttribute("data-lr-layer")])); });
+    }
+    var drag = null;
+    function bufferLabel() {             // the buffer width, written once on the buffer edge nearest the lot
+      if (!D.buffers.length || !UI.stream || !D.site.buffer) return;
+      var c = bounds(LOT), mid = [(c[0] + c[2]) / 2, (c[1] + c[3]) / 2], best = null;
+      D.buffers.forEach(function (ring) { ring.forEach(function (p) { var dd = Math.hypot(p[0] - mid[0], p[1] - mid[1]); if (!best || dd < best[0]) best = [dd, p]; }); });
+      if (best) map.label(ll(best[1]), D.site.buffer.w + " ft buffer", "water");
+    }
     function draw() {
       var C = calc(); keep.C = C;
       map.clearLabels();
-      var bad = function (id) { return C.rows.some(function (r) { return r.id === id && r.status === "no"; }); };
+      var bad = function (id) { return C.rows.some(function (r) { return r.id === id && r.status === "fail"; }); };
       var set = function (s, f) { map.setData(s, f); };
-      set("lot", fc([poly(LOT)]));
-      set("exist", fc(EXIST ? [poly(EXIST)] : []));
-      set("sheds", fc(SHEDS.map(function (r) { return poly(r); })));
-      set("bldgs", fc(D.bldgs.map(function (r) { return poly(r); })));
-      set("buffers", fc(BUF.map(function (r) { return poly(r); })));
       var fails = [], dims = [];
+      set("envelope", fc((C.geo.envelope || []).map(function (r) { return poly(r); })));
       if (S.mode === "none") {
-        ["front", "rear", "pole", "lots", "split", "newline", "newhouse", "handle"].forEach(function (k) { set(k, fc([])); });
+        ["pole", "split", "newline", "newhouse", "handle"].forEach(function (k) { set(k, fc([])); });
       } else {
-        var houseBad = C.mode === "flag" ? bad("fs") || bad("buf") : bad("ns") || bad("buf");
-        set("newhouse", fc([poly(C.geo.newHouse, { c: houseBad ? "#dc2626" : "#7c3aed" })]));
+        var houseBad = C.rows.some(function (r) { return ["fs", "ns", "buf", "smf", "st2"].indexOf(r.id) >= 0 && r.status === "fail"; });
+        set("newhouse", fc([poly(C.geo.newHouse, { c: houseBad ? RED : BLUE })]));
         var h = S.house, a = h.rot * Math.PI / 180, hp = [h.cx - Math.sin(a) * (h.d / 2 + 7), h.cy + Math.cos(a) * (h.d / 2 + 7)];
         set("handle", fc([pt(hp)]));
       }
       if (C.mode === "flag") {
-        set("front", fc(C.geo.front.map(function (r) { return poly(r); }))); set("rear", fc([poly(C.geo.rear)])); set("pole", fc(C.geo.pole.map(function (r) { return poly(r); })));
-        set("lots", fc([])); set("split", fc([])); set("newline", fc([line(C.geo.newLine)]));
+        set("pole", fc(C.geo.pole.map(function (r) { return poly(r); }))); set("split", fc([])); set("newline", fc([line(C.geo.newLine)]));
         if (bad("fa") || bad("fw")) C.geo.front.forEach(function (r) { fails.push(poly(r)); }); if (bad("ra") || bad("rw")) fails.push(poly(C.geo.rear));
         if (bad("sy")) C.geo.pole.forEach(function (r) { fails.push(poly(r)); });
-        if (MEAS) {             // measurements only when asked for (Ash: no clutter on the plan; the numbers are in the panel)
+        if (UI.meas) {              // measurements only when asked for (Ash: no text on the plan by default)
           var exB = bounds(EXIST), mx = (exB[0] + exB[2]) / 2;
           dims.push(line([[mx, exB[3]], [mx, S.lineY]])); map.label(ll([mx, (exB[3] + S.lineY) / 2]), f1(C.rearYard) + " ft", bad("ry") ? "bad" : "");
           var py = Math.min(S.lineY * 0.42, S.lineY - 6), sx = sideX(py, S.poleSide), sg = S.poleSide === "left" ? 1 : -1;
@@ -769,15 +949,15 @@
           var gy = (exB[1] + exB[3]) / 2, ex2 = S.poleSide === "left" ? exB[0] : exB[2], gx = sideX(gy, S.poleSide);
           if (C.gap > 0 && gx != null) { var px = gx + sg * S.poleW; dims.push(line([[ex2, gy], [px, gy]])); map.label(ll([(ex2 + px) / 2, gy + 4]), f1(C.gap) + " ft", bad("sy") ? "bad" : ""); }
         }
-      } else if (C.mode === "side") {
-        set("front", fc([])); set("rear", fc([])); set("pole", fc([])); set("newline", fc([]));
-        set("lots", fc([poly(C.geo.lotA, { c: "#3b82f6" }), poly(C.geo.lotB, { c: "#16a34a" })]));
-        set("split", fc([line(C.geo.split)]));
+      } else if (C.mode === "side" || C.mode === "small") {
+        set("pole", fc([])); set("newline", fc([])); set("split", fc([line(C.geo.split)]));
         if (bad("la") || bad("wa")) fails.push(poly(C.geo.lotA)); if (bad("lb") || bad("wb")) fails.push(poly(C.geo.lotB));
-        if (MEAS && EXIST) { var eb = bounds(EXIST), gy2 = (eb[1] + eb[3]) / 2, ex3 = Math.abs(eb[0] - S.split) < Math.abs(eb[2] - S.split) ? eb[0] : eb[2];
+        if (UI.meas && EXIST) { var eb = bounds(EXIST), gy2 = (eb[1] + eb[3]) / 2, ex3 = Math.abs(eb[0] - S.split) < Math.abs(eb[2] - S.split) ? eb[0] : eb[2];
           if (!C.crosses) { dims.push(line([[ex3, gy2], [S.split, gy2]])); map.label(ll([(ex3 + S.split) / 2, gy2 + 4]), f1(C.exToSplit) + " ft", bad("xs") ? "bad" : ""); } }
       }
-      set("fail", fc(fails)); set("dims", fc(dims));
+      set("fail", fc(fails)); set("dims", fc(UI.meas ? dims : []));
+      bufferLabel();
+      applyLayers();
       map.render();
       panel(C); table(C); summaryLive(C);
     }
@@ -787,68 +967,64 @@
     function table(C) {
       var tb = $("#lr-req tbody"); if (!tb) return;
       tb.innerHTML = C.rows.map(function (r) {
-        return '<tr class="' + (r.status === "no" ? "bad" : "") + '"><td><b>' + esc(r.req) + "</b>" + (r.status === "no" ? '<div class="lr-why">' + esc(r.why) + "</div>" : "") +
-          (r.quote ? "<details><summary>UDO text</summary><p>" + esc(r.quote) + "</p></details>" : "") + '</td><td class="nw">' + esc(r.sec) + "</td><td>" + esc(r.need) + "</td><td>" + esc(r.have) +
-          '</td><td class="nw"><span class="lr-pill ' + r.status + '">' + PILL[r.status] + "</span></td></tr>";
+        return '<tr class="' + r.status + '"><td class="lr-req-name"><b>' + esc(r.req) + "</b>" +
+          (r.quote ? '<details class="lr-udo"><summary><span class="lr-sec">' + esc(r.sec) + '</span><span class="lr-udo-l">UDO text</span></summary><p>' + esc(r.quote) + "</p></details>" : '<span class="lr-sec">' + esc(r.sec) + "</span>") +
+          (r.status === "fail" ? '<span class="lr-why">' + esc(r.why) + ".</span>" : "") + "</td><td>" + esc(r.need) + "</td><td>" + esc(r.have) + '</td><td class="nw">' + pill(r.status) + "</td></tr>";
       }).join("");
-      var n = C.rows.filter(function (r) { return r.status === "no"; }).length;
-      $("#lr-req-state").innerHTML = isProposed() ? "Showing the <b>proposed layout</b>." : "Showing <b>your changes</b> from the Site plan. <button type='button' class='lr-lnk' data-lr-reset>Reset to proposed layout</button>";
-      var cnt = $("#lr-req-count"); cnt.textContent = n ? n + " rule" + (n > 1 ? "s" : "") + " not met" : "No dimensional rule broken"; cnt.className = "lr-badge " + (n ? "red" : "green");
+      var n = C.rows.filter(function (r) { return r.status === "fail"; }).length, rv = C.rows.filter(function (r) { return r.status === "review"; }).length;
+      $("#lr-req-state").innerHTML = isProposed() ? "Showing the proposed layout." : "Showing your changes. <button type='button' class='lr-lnk' data-lr-reset>Reset to the proposed layout</button>";
+      $("#lr-req-count").innerHTML = n ? pill("fail", n + (n > 1 ? " rules not met" : " rule not met")) : rv ? pill("review", rv + " to review") : pill("pass", "All rules met");
     }
     function panel(C) {
-      var box = $("#lr-live"); if (!box) return;
-      if (S.mode === "none") { box.innerHTML = '<div class="lr-live-h na">Not screened</div><p class="lr-note">' + esc(cap1((D.screen.why || []).join("; ") || "This lot is outside what Lotline screens.")) + "</p>"; return; }
+      var box = $("#lr-live"); if (!box || S.mode === "none") return;
       var n = C.issues.length;
       var kv = C.mode === "flag"
-        ? [["Front lot", f0(C.frontArea) + " sf"], ["Rear lot", f0(C.rearArea) + " sf"], ["Rear lot width", f1(C.rearWidth) + " ft"], ["Front lot width", f1(C.frontWidth) + " ft"],
-           ["Pole", S.poleW + " ft × " + f1(C.poleLen) + " ft"], ["Rear yard", f1(C.rearYard) + " ft"], ["House to pole", C.gap > 0 ? f1(C.gap) + " ft" : "overlaps"], ["New house to lines", C.inRear ? f1(C.newSetback) + " ft" : "outside"],
-           ["New house", S.house.w + " × " + S.house.d + " ft"]]
-        : [["Lot with house", f0(C.lotA) + " sf"], ["New lot", f0(C.lotB) + " sf"], ["Widths", f1(C.widthA) + " / " + f1(C.widthB) + " ft"], ["House to new line", !EXIST ? "no house" : C.crosses ? "crosses" : f1(C.exToSplit) + " ft"],
-           ["New house", S.house.w + " × " + S.house.d + " ft"]];
-      box.innerHTML = '<div class="lr-live-h ' + (n ? "bad" : "ok") + '">' + (n ? n + " rule" + (n > 1 ? "s" : "") + " not met" : "Meets the screened dimensional rules") + "</div>" +
-        (n ? '<ul class="lr-iss">' + C.issues.map(function (i) { return "<li>" + esc(i) + "</li>"; }).join("") + "</ul>" : "") +
-        '<dl class="lr-kv">' + kv.map(function (k) { return "<dt>" + k[0] + "</dt><dd>" + k[1] + "</dd>"; }).join("") + "</dl>" +
-        (C.fire.length ? '<p class="lr-note warn">Fire-rated wall required (NC Residential Code R302.1), verify with designer. (' + esc(C.fire.join("; ")) + ")</p>" : "") +
+        ? [["Front lot", sf(C.frontArea)], ["Rear lot", sf(C.rearArea)], ["Front lot width", f1(C.frontWidth) + " ft"], ["Rear lot width", f1(C.rearWidth) + " ft"],
+           ["Pole", S.poleW + " ft by " + f0(C.poleLen) + " ft"], ["Rear yard, existing house", f1(C.rearYard) + " ft"], ["Existing house to pole", C.gap > 0 ? f1(C.gap) + " ft" : "Overlaps"],
+           ["New house to nearest line", C.inRear ? f1(C.newSetback) + " ft" : "Outside the lot"]]
+        : [[EXIST ? "Lot with the house" : "First lot", sf(C.lotA)], [EXIST ? "New lot" : "Second lot", sf(C.lotB)], ["Lot widths", f1(C.widthA) + " and " + f1(C.widthB) + " ft"]]
+          .concat(EXIST ? [["Existing house to new line", C.crosses ? "Crosses the line" : f1(C.exToSplit) + " ft"]] : []);
+      kv.push(["New house footprint", S.house.w + " by " + S.house.d + " ft"]);
+      box.innerHTML = '<div class="lr-live-h">' + (n ? pill("fail", n + (n > 1 ? " rules not met" : " rule not met")) : pill("pass", "Meets the screened rules")) +
+        '<span class="lr-k">' + esc({ flag: "Flag lot", side: "Side by side split", small: "Small Lot Option split" }[S.mode]) + "</span></div>" +
+        (n ? '<ul class="lr-iss">' + C.issues.map(function (i) { return "<li>" + esc(i) + ".</li>"; }).join("") + "</ul>" : "") +
+        '<dl class="lr-kv">' + kv.map(function (k) { return "<dt>" + esc(k[0]) + "</dt><dd>" + esc(k[1]) + "</dd>"; }).join("") + "</dl>" +
+        (C.fire.length ? '<p class="lr-note">Walls within 5 ft of a lot line need a fire rating (NC Residential Code R302.1). Confirm with the designer.</p>' : "") +
         C.notes.map(function (t) { return '<p class="lr-note">' + esc(t) + "</p>"; }).join("");
-      var cn = $("#lr-cap-note"); if (cn) cn.hidden = !(S.mode === "flag" && reduced());
-      $$("[data-lr-flag]").forEach(function (e) { e.hidden = S.mode !== "flag"; });
-      $$("[data-lr-side]").forEach(function (e) { e.hidden = S.mode !== "side"; });
-      var fire = $("#lr-fire-note"); if (fire) fire.hidden = !C.fire.length;
       sync();
     }
-    function summaryLive(C) {                // the summary's numbers follow the proposed layout only
+    function summaryLive(C) {                // the summary follows the proposed layout only
       if (!isProposed() || keep.summaryDone) return;
       keep.summaryDone = true; keep.C0 = C;
-      var el = $("#lr-summary-body"); if (el) el.innerHTML = summaryHTML(D, C);
-      var ld = $("#lr-proposed-lots"); if (ld) ld.innerHTML = proposedLotsHTML(D, C);
-      var cs = $("#lr-cons-imp"); if (cs) cs.innerHTML = impText(D, C);
+      var el = $("#lr-summary"); if (el) el.innerHTML = summaryHTML(D, C);
     }
     // ── controls ───────────────────────────────────────────────────────────────────────────────────────────────────
     function setv(sel, v) { var e = $(sel); if (e && document.activeElement !== e) e.value = Math.round(v * 10) / 10; }
     function sync() {
-      $$("input[name=lr-mode]").forEach(function (i) { i.checked = i.value === S.mode; });
+      $$("[data-lr-mode]").forEach(function (b) { b.setAttribute("aria-pressed", String(b.getAttribute("data-lr-mode") === S.mode)); });
       $$("[data-pw]").forEach(function (b) { b.setAttribute("aria-pressed", String(+b.dataset.pw === S.poleW)); });
-      $$("[data-ps]").forEach(function (b) { b.setAttribute("aria-pressed", String(b.dataset.ps === S.poleSide)); b.textContent = compass(b.dataset.ps) + " side"; });
+      $$("[data-ps]").forEach(function (b) { b.setAttribute("aria-pressed", String(b.dataset.ps === S.poleSide)); b.textContent = compass(b.dataset.ps); });
       $$("[data-sh]").forEach(function (b) { b.setAttribute("aria-pressed", String((b.dataset.sh === "1") === S.shared)); });
       setv("#lr-in-line", S.lineY - LB[1]); setv("#lr-rg-line", S.lineY - LB[1]);
       setv("#lr-in-split", S.split - LB[0]); setv("#lr-rg-split", S.split - LB[0]);
-      setv("#lr-in-w", S.house.w); setv("#lr-in-d", S.house.d); setv("#lr-in-rot", S.house.rot); setv("#lr-rg-rot", S.house.rot);
+      setv("#lr-in-w", S.house.w); setv("#lr-in-d", S.house.d); setv("#lr-in-rot", S.house.rot);
       setv("#lr-in-heated", S.heated); setv("#lr-in-stories", S.stories); setv("#lr-in-height", S.height);
-      var r = reduced() && S.mode === "flag";
-      $("#lr-in-heated").max = r ? RU.cap : 6000; $("#lr-in-stories").max = r ? RU.capStories : 4; $("#lr-in-height").max = r ? RU.capHeight : 60;
+      $$("[data-lr-flag]").forEach(function (e) { e.hidden = S.mode !== "flag"; });
+      $$("[data-lr-side]").forEach(function (e) { e.hidden = S.mode !== "side" && S.mode !== "small"; });
+      var cb = $("#lr-capbox"); if (cb) cb.hidden = !((S.mode === "flag" && reduced()) || S.mode === "small");
     }
     function capv(name, v) {
-      var msg = $("#lr-cap-msg");
-      if (S.mode === "flag" && reduced()) {
-        var lim = { heated: RU.cap, stories: RU.capStories, height: RU.capHeight }[name];
-        if (v > lim) { msg.textContent = "Blocked: " + { heated: f0(RU.cap) + " heated sf", stories: RU.capStories + " stories", height: RU.capHeight + " ft" }[name] + " is the maximum with a pole under " + RU.poleStd + " ft (" + ((Q.reduced_pole_house_cap || {}).s || "Sec. 6.12.5A.2a") + ")."; msg.hidden = false; return lim; }
-      }
-      msg.hidden = true; return v;
+      var msg = $("#lr-cap-msg"), lim = null;
+      if (S.mode === "flag" && reduced()) lim = { heated: RU.cap, stories: RU.capStories, height: RU.capHeight }[name];
+      if (S.mode === "small") lim = { heated: sm.heated, stories: 2, height: 32 }[name];
+      if (msg && lim != null && v > lim) { msg.textContent = "The maximum here is " + f0(lim) + { heated: " heated sf.", stories: " stories.", height: " ft." }[name]; msg.hidden = false; return lim; }
+      if (msg) msg.hidden = true;
+      return v;
     }
     function num(sel, fn) { var e = $(sel); if (e) e.addEventListener("input", function () { var v = parseFloat(this.value); if (!isNaN(v)) { fn(v); draw(); } }); }
     function bindControls() {
-      $$("input[name=lr-mode]").forEach(function (i) { i.addEventListener("change", function () { if (this.disabled) return; switchMode(this.value); }); });
-      $$("[data-pw]").forEach(function (b) { b.addEventListener("click", function () { S.poleW = +b.dataset.pw; S.heated = capv("heated", S.heated); S.stories = capv("stories", S.stories); S.height = capv("height", S.height); $("#lr-cap-msg").hidden = true; draw(); }); });
+      $$("[data-lr-mode]").forEach(function (b) { b.addEventListener("click", function () { if (!b.disabled) switchMode(b.getAttribute("data-lr-mode")); }); });
+      $$("[data-pw]").forEach(function (b) { b.addEventListener("click", function () { if (b.disabled) return; S.poleW = +b.dataset.pw; S.heated = capv("heated", S.heated); S.stories = capv("stories", S.stories); S.height = capv("height", S.height); draw(); }); });
       $$("[data-ps]").forEach(function (b) { b.addEventListener("click", function () { S.poleSide = b.dataset.ps; draw(); }); });
       $$("[data-sh]").forEach(function (b) { b.addEventListener("click", function () { S.shared = b.dataset.sh === "1"; draw(); }); });
       var lineMin = EXIST ? Math.ceil(bounds(EXIST)[3] - LB[1]) : 20, lineMax = Math.floor(LB[3] - LB[1] - 20);
@@ -856,49 +1032,46 @@
       ["#lr-in-split", "#lr-rg-split"].forEach(function (s) { var e = $(s); if (!e) return; e.min = 5; e.max = Math.floor(LB[2] - LB[0] - 5); num(s, function (v) { S.split = LB[0] + v; }); });
       num("#lr-in-w", function (v) { S.house.w = Math.max(10, Math.min(80, v)); });
       num("#lr-in-d", function (v) { S.house.d = Math.max(10, Math.min(80, v)); });
-      ["#lr-in-rot", "#lr-rg-rot"].forEach(function (s) { num(s, function (v) { var m = ((v % 360) + 360) % 360; S.house.rot = m > 180 ? m - 360 : m; }); });
+      num("#lr-in-rot", function (v) { var m = ((v % 360) + 360) % 360; S.house.rot = m > 180 ? m - 360 : m; });
       [["#lr-in-heated", "heated"], ["#lr-in-stories", "stories"], ["#lr-in-height", "height"]].forEach(function (p) {
-        $(p[0]).addEventListener("input", function () { var v = parseFloat(this.value); if (isNaN(v)) return; var c = capv(p[1], v); S[p[1]] = c; if (c !== v) this.value = c; draw(); });
+        var e = $(p[0]); if (!e) return;
+        e.addEventListener("input", function () { var v = parseFloat(this.value); if (isNaN(v)) return; var c = capv(p[1], v); S[p[1]] = c; if (c !== v) this.value = c; draw(); });
       });
+      $$("[data-lr-layer]").forEach(function (b) { b.addEventListener("click", function () { var k = b.getAttribute("data-lr-layer"); UI[k] = !UI[k]; saveUI(); draw(); }); });
+      $$("[data-base]").forEach(function (b) { b.addEventListener("click", function () { base(b.dataset.base === "aerial"); }); });
+      var mb = $("#lr-meas"); if (mb) mb.addEventListener("click", function () { UI.meas = !UI.meas; saveUI(); mb.setAttribute("aria-pressed", String(UI.meas)); draw(); });
+      $$("[data-more]").forEach(function (c) { c.addEventListener("change", function () { map.setVisible("r-" + c.getAttribute("data-more"), c.checked); }); });
       root.addEventListener("click", function (e) {
         if (e.target.closest("[data-lr-reset]")) reset();
-        var sb = e.target.closest(".lr-sec-h button"); if (sb) { var s = sb.closest("section"), c = s.classList.toggle("collapsed"); sb.setAttribute("aria-expanded", String(!c)); if (!c && s.id === "lr-site") map.resize(); }
-        var ta = e.target.closest(".lr-toc a"); if (ta) { e.preventDefault(); var t = root.querySelector(ta.getAttribute("data-to")); if (t) { if (t.classList.contains("collapsed")) t.querySelector(".lr-sec-h button").click(); t.scrollIntoView({ behavior: "smooth", block: "start" }); } }
-        if (e.target.closest("[data-lr-print]")) { root.querySelectorAll("section.collapsed .lr-sec-h button").forEach(function (b) { b.click(); }); root.querySelectorAll("details").forEach(function (d) { d.open = true; }); setTimeout(function () { window.print(); }, 50); }
+        if (e.target.closest("[data-lr-print]")) { root.querySelectorAll("details").forEach(function (d) { d.open = true; }); setTimeout(function () { window.print(); }, 50); }
       });
-      $$("[data-base]").forEach(function (b) { b.addEventListener("click", function () { base(b.dataset.base === "aerial"); }); });
-      var mb = $("#lr-meas"); if (mb) mb.addEventListener("click", function () { MEAS = keep.meas = !MEAS; mb.setAttribute("aria-pressed", String(MEAS)); draw(); });
-      $("#lr-layers").innerHTML = '<label class="lr-chk"><input type="checkbox" checked disabled> Parcels (Durham parcel layer)</label>' +
-        LAYERS.map(function (L) { return '<label class="lr-chk"><input type="checkbox" data-layer="' + L.id + '"' + (L.id === "buffers" && BUF.length ? " checked" : "") + "> " + esc(L.name) + "</label>"; }).join("") +
-        NA.map(function (n) { return '<div class="lr-chk na">' + n + ": not available, verify</div>"; }).join("");
-      $$("[data-layer]").forEach(function (c) { c.addEventListener("change", function () {
-        var L = LAYERS.filter(function (x) { return x.id === c.dataset.layer; })[0]; map.setVisible(L.vector ? L.id : "r-" + L.id, c.checked);
-      }); });
     }
     function base(aerial) {
-      keep.base = aerial ? "aerial" : "street";
-      map.setBase(keep.base);
+      UI.base = aerial ? "aerial" : "street"; saveUI();
+      map.setBase(UI.base);
       map.setVisible("base-imp", !aerial); map.setVisible("base-roads", !aerial);
-      map.setPaint("exist", "outline", aerial ? "#fff" : "#0f172a"); map.setPaint("exist", "opacity", aerial ? 0 : 0.12);
-      map.setPaint("front", "opacity", aerial ? 0.1 : 0.2); map.setPaint("rear", "opacity", aerial ? 0.1 : 0.22);
-      map.setPaint("parcels", "color", aerial ? "#fde68a" : "#7c2d12");
+      map.setPaint("exist", "opacity", aerial ? 0 : 0.12);
+      map.setPaint("parcels", "color", aerial ? "#ffffff" : INK); map.setPaint("bldgs", "color", aerial ? "#ffffff" : INK);
       map.render();
       $$("[data-base]").forEach(function (b) { b.setAttribute("aria-pressed", String((b.dataset.base === "aerial") === aerial)); });
     }
     function switchMode(m) {
       if (m === S.mode) return;
       if (m === "flag" && !EXIST) return;
-      if (m === "side") {
-        S._flagHouse = clone(S.house);
-        if (!S.sideHouse) {
-          var ex = EXIST ? bounds(EXIST) : [LB[2], 0, LB[2], 0], vacantLeft = (ex[0] + ex[2]) / 2 > S.split, lo = vacantLeft ? LB[0] : S.split, hi = vacantLeft ? S.split : LB[2];
-          S.sideHouse = { cx: (lo + hi) / 2, cy: LB[1] + RU.street + 16, w: S.house.w, d: S.house.d, rot: 0 };
+      if (m === "small" && !RU.smallOk) return;
+      if (m === "side" || m === "small") {
+        if (S.mode === "flag") {
+          S._flagHouse = clone(S.house);
+          if (!S.sideHouse) {
+            var Rn = m === "small" ? sm : std, ex = EXIST ? bounds(EXIST) : [LB[2], 0, LB[2], 0], vacantLeft = (ex[0] + ex[2]) / 2 > S.split, lo = vacantLeft ? LB[0] : S.split, hi = vacantLeft ? S.split : LB[2];
+            S.sideHouse = { cx: (lo + hi) / 2, cy: LB[1] + Rn.street + S.house.d / 2 + 2, w: S.house.w, d: S.house.d, rot: 0 };
+          }
+          S.house = clone(S.sideHouse);
         }
-        S.house = clone(S.sideHouse);
-      } else { S.sideHouse = clone(S.house); S.house = clone(S._flagHouse || D.proposed.house); if (!S.lineY) S.lineY = Math.min(bounds(EXIST)[3] + RU.rear, LB[3] - 20); }
+      } else { S.sideHouse = clone(S.house); S.house = clone(S._flagHouse || D.proposed.house); if (!S.lineY) S.lineY = Math.min(bounds(EXIST)[3] + std.rear, LB[3] - 20); }
       S.mode = m; draw();
     }
-    function reset() { Object.keys(S).forEach(function (k) { delete S[k]; }); Object.assign(S, clone(D.proposed)); $("#lr-cap-msg").hidden = true; draw(); }
+    function reset() { Object.keys(S).forEach(function (k) { delete S[k]; }); Object.assign(S, clone(D.proposed)); var cm = $("#lr-cap-msg"); if (cm) cm.hidden = true; draw(); }
     function dragStart(kind, lngLat) { drag = { kind: kind, p0: fr(lngLat), h0: clone(S.house), y0: S.lineY, s0: S.split }; }
     function dragMove(lngLat) {
       if (!drag) return;
@@ -909,226 +1082,203 @@
       if (drag.kind === "split") S.split = Math.round(Math.max(LB[0] + 5, Math.min(LB[2] - 5, drag.s0 + dx)) * 10) / 10;
       draw();
     }
-    // section menu highlight
-    var links = $$(".lr-toc a");
-    if (window.IntersectionObserver) {
-      var io = new IntersectionObserver(function (es) { es.forEach(function (e) { if (e.isIntersecting) links.forEach(function (a) { a.classList.toggle("on", a.getAttribute("data-to") === "#" + e.target.id); }); }); }, { rootMargin: "-20% 0px -70% 0px" });
-      $$("section").forEach(function (s) { io.observe(s); });
-    }
     bindControls();
-    if (keep.base === "aerial") base(true);
+    if (UI.base === "aerial") base(true);
     sync();
-    map.fit(bboxLL(LOT, 25), 30);
+    map.fit(bboxLL(LOT, 30), 24);
     draw();
     return { calc: calc, state: S, data: D, ll: ll, fr: fr, map: map, draw: draw };
   }
 
-  // ── report HTML ──────────────────────────────────────────────────────────────────────────────────────────────────
+  // ── page HTML ────────────────────────────────────────────────────────────────────────────────────────────────────
   function addrLine(D) { return title(D.address) + ", Durham, NC" + (D.zip ? " " + D.zip : ""); }
-  function splitWords(D) {
-    var p = D.proposed;
-    return p.mode === "flag" ? "flag lot subdivision" + (p.poleW < D.rules.poleStd ? ", using the reduced " + p.poleW + " ft pole" : "") : "side-by-side split";
+  function pathName(D, C) {
+    var m = C ? C.mode : D.proposed.mode, p = D.proposed;
+    if (m === "flag") return "Flag lot" + (p.poleW < D.rules.poleStd ? ", " + p.poleW + " ft pole" : "");
+    if (m === "small") return "Small Lot Option split";
+    if (m === "side") return "Side by side split";
+    return "";
   }
-  function verdict(D) {
-    var L = LS.labels, r = D.screen;
-    if (r.label === L.MEETS) return { cls: "ok", t: "Preliminary finding: This lot appears to meet the basic dimensional standards for a " + splitWords(D) + " under the Durham UDO. Verification required." };
-    if (r.label === L.UNCLEAR) return { cls: "warn", t: "Preliminary finding: Inconclusive; professional review needed." };
-    if (r.label === L.FAILS) return { cls: "bad", t: "Preliminary finding: This lot does not appear to meet the minimum standards for subdivision under current " + (r.zoning || "zoning") + " rules." };
-    return { cls: "na", t: "Not screened: " + cap1(r.label) + "." };
+  function verdict(D, C) {
+    var L = LS.labels, r = D.screen, d = D.rules.district;
+    if (!D.screened) return { st: "na", head: "Not Screened", t: cap1((r.why || [])[0] || r.label) + "." };
+    var live = C && C.mode !== "none" ? C.issues.length : 0, small = D.paths.small;
+    if (D.proposed.mode === "small" && !live) return { st: "review", head: "Small Lot Option Only", t: "The standard " + d + " minimums do not allow a split, but the Small Lot Option appears to. Verification required." };
+    if (r.label === L.MEETS && !live) return { st: "pass", head: "Appears Feasible", t: "This lot appears to meet the " + d + " dimensional standards for a " + pathName(D, C).toLowerCase() + ". Verification required." };
+    if (r.label === L.UNCLEAR && !live) return { st: "review", head: "Needs Review", t: "This lot is close to a limit or has a constraint that needs professional review." };
+    var tail = small && small.grade !== "fail" && D.proposed.mode !== "small" ? " The Small Lot Option may still work; see Subdivision Paths." : "";
+    return { st: "fail", head: "Does Not Appear Feasible", t: "This lot does not appear to meet the " + d + " minimums for a split." + tail };
+  }
+  function plainWhy(t) {                   // the screen's short reasons, written out for the page
+    var m = String(t).match(/^split: width (\S+) ft is under (\S+) ft$/);
+    if (m) return "Side by side split: the lot is " + m[1] + " ft wide, and two lots need " + m[2] + " ft.";
+    m = String(t).match(/^split: area (\S+) sf is under (\S+) sf$/);
+    if (m) return "Side by side split: the lot is " + m[1] + " sf, and two lots need " + m[2] + " sf.";
+    m = String(t).match(/^flag: (.*)$/);
+    if (m) return "Flag lot: " + m[1].replace("plus a 5 ft yard", "plus the side yard") + ".";
+    return cap1(t) + ".";
   }
   function summaryHTML(D, C) {
-    var v = verdict(D), r = D.screen, RU = D.rules, reasons = [], p = D.proposed;
-    if (D.screened) {
-      var w = r.lot_width_ft;
-      if (w != null) reasons.push("The lot is " + f0(w) + " ft wide, " + (w >= 2 * RU.minWidth ? "wide enough" : "too narrow") + " for a side-by-side split (" + 2 * RU.minWidth + " ft needed for two " + RU.minWidth + " ft lots).");
-      if (C && C.mode === "flag") {
-        reasons.push("It is " + f0(r.depth_ft) + " ft deep. With a new lot line " + f0(C.rearYard) + " ft behind the existing house, the rear lot is about " + f0(C.rearArea) + " sf and " + f0(C.rearWidth) + " ft wide (" + f0(RU.minArea) + " sf and " + RU.minWidth + " ft needed)" +
-          (C.inRear ? ", and a " + p.house.w + " × " + p.house.d + " ft house fits with " + f1(C.newSetback) + " ft to the nearest line (" + RU.side + " ft needed)." : "."));
-        reasons.push("A " + p.poleW + " ft pole " + (p.poleW < RU.poleStd ? (RU.reducedOk ? "is allowed in the " + cap1(String(RU.tier).toLowerCase()) + " Tier and " : "is NOT allowed in this tier, and ") : "") + "leaves " + (C.gap > 0 ? f1(C.gap) + " ft" : "no room") + " beside the house (" + RU.side + " ft needed).");
-      } else if (C && C.mode === "side") {
-        reasons.push("A new lot line down the middle gives lots of about " + f0(C.lotA) + " and " + f0(C.lotB) + " sf, " + f0(C.widthA) + " and " + f0(C.widthB) + " ft wide (" + f0(RU.minArea) + " sf and " + RU.minWidth + " ft needed each).");
-      }
+    var v = verdict(D, C), r = D.screen, RU = D.rules, reasons = [];
+    if (D.screened && C) {
+      if (C.issues.length) C.issues.slice(0, 3).forEach(function (t) { reasons.push(t + "."); });
+      else if (C.mode === "flag") reasons.push("Front lot " + sf(C.frontArea) + " and rear lot " + sf(C.rearArea) + " (" + sf(RU.std.area) + " each required), with a " + D.proposed.poleW + " ft pole and a " + f0(C.rearYard) + " ft rear yard behind the existing house.");
+      else if (C.mode === "side" || C.mode === "small") { var Rn = C.mode === "small" ? RU.small : RU.std; reasons.push("Lots of " + sf(C.lotA) + " and " + sf(C.lotB) + ", " + f0(C.widthA) + " and " + f0(C.widthB) + " ft wide (" + sf(Rn.area) + " and " + ft(Rn.width) + " required)."); }
     }
-    (r.why || []).forEach(function (t) { reasons.push(cap1(t) + "."); });
-    (r.notes || []).filter(function (t) { return /flood|historic|shed|corner|Neighborhood|piece|cities/.test(t); }).forEach(function (t) { reasons.push(cap1(t) + "."); });
-    if (D.site.near_water) reasons.push("A mapped stream or water body is within " + STREAM_NEAR_FT + " ft; a buffer is drawn and kept clear of the new house. Mapped streams are approximate; a stream determination may be required.");
-    var cards = [["Existing lot", f0(D.parcel.lot_area) + " sf"], ["Frontage × depth", r.frontage_ft != null ? f0(r.frontage_ft) + " × " + f0(r.depth_ft) + " ft" : "Not found"]];
-    if (C && C.mode === "flag") cards = cards.concat([["Front lot", f0(C.frontArea) + " sf"], ["Rear lot", f0(C.rearArea) + " sf"], ["Pole", p.poleW + " ft"], ["House to new line", f0(C.rearYard) + " ft"]]);
-    else if (C && C.mode === "side") cards = cards.concat([["Lot with house", f0(C.lotA) + " sf"], ["New lot", f0(C.lotB) + " sf"], ["Widths", f0(C.widthA) + " / " + f0(C.widthB) + " ft"]]);
-    var cardHTML = cards.map(function (c) { return '<div class="lr-card"><div class="l">' + esc(c[0]) + '</div><div class="v">' + esc(c[1]) + "</div></div>"; }).join("");
-    var ok = D.checks.filter(function (c) { return c.ok === false; }).length;
-    return '<div class="lr-verdict ' + v.cls + '"><p class="f">' + esc(v.t) + "</p>" + (reasons.length ? "<ol>" + reasons.slice(0, 6).map(function (t) { return "<li>" + esc(t) + "</li>"; }).join("") + "</ol>" : "") + "</div>" +
-      '<div class="lr-cards">' + cardHTML + "</div>" +
-      '<p class="lr-k">Lot lines are from county tax maps and may differ from a survey by several feet. ' + (ok ? "<b>" + ok + " accuracy check" + (ok > 1 ? "s" : "") + " need attention (see Lot data).</b>" : "Every accuracy check in Lot data passed.") + "</p>";
-  }
-  function proposedLotsHTML(D, C) {
-    if (!C || C.mode === "none") return "<tr><td colspan=2>No layout: this lot was not screened.</td></tr>";
-    if (C.mode === "flag") return "<tr><td>Front lot (keeps the existing house)</td><td class='num'>" + f0(C.frontArea) + " sf, " + f0(C.frontWidth) + " ft wide</td></tr>" +
-      "<tr><td>Rear lot, without the pole</td><td class='num'>" + f0(C.rearArea) + " sf, " + f0(C.rearWidth) + " ft wide</td></tr>" +
-      "<tr><td>Rear lot with the pole</td><td class='num'>" + f0(C.flagArea) + " sf</td></tr><tr><td>Pole</td><td class='num'>" + D.proposed.poleW + " ft × " + f0(C.poleLen) + " ft, " + f0(C.poleArea) + " sf</td></tr>";
-    return "<tr><td>Lot with the existing house</td><td class='num'>" + f0(C.lotA) + " sf, " + f0(C.widthA) + " ft wide</td></tr><tr><td>New lot</td><td class='num'>" + f0(C.lotB) + " sf, " + f0(C.widthB) + " ft wide</td></tr>";
-  }
-  function impText(D, C) {
+    if (D.screened && r.label === LS.labels.UNCLEAR) (r.why || []).slice(0, 2).forEach(function (t) { reasons.push(plainWhy(t)); });
+    if (D.screened && r.label === LS.labels.FAILS && !(C && C.issues.length)) (r.why || []).slice(0, 2).forEach(function (t) { reasons.push(plainWhy(t)); });
     var s = D.site;
-    if (!s.watershed_code) return "Not in a watershed protection overlay.";
-    var fjb = /^(F\/J-B|E-B)/.test(s.watershed_code);
-    var t = fjb ? "Lot sizes follow the zoning district's rules. Impervious surface is limited to 24% (low density option) or 70% (high density option)." : "Impervious limits for " + s.watershed_code + " depend on the tier and distance to the reservoir (Sec. 8.7.2B table); verify with Planning.";
-    if (C && C.mode !== "none") t += " The new house alone is about " + f1(C.impHouse) + "% of the new lot" + (C.mode === "flag" ? "; with the whole pole paved it is about " + f1(C.impMax) + "%." : ".");
-    return esc(t + " Verify with Planning which option applies.");
+    if (s.buffer && s.buffer_on_lot > 1) reasons.push("A " + s.buffer.w + " ft stream buffer covers " + (s.buffer_on_lot >= 0.99 * D.parcel.lot_area ? "the whole lot." : sf(s.buffer_on_lot) + " of the lot."));
+    if (s.flood_on_lot > 1) reasons.push("Part of the lot is in a regulated flood zone.");
+    var tiles = [["District", RU.district + (RU.tier ? ", " + tierName(RU.tier) + " Tier" : "")], ["Lot Area", sf(D.parcel.lot_area)]];
+    if (r.lot_width_ft != null) tiles.push(["Lot Width", ft(r.lot_width_ft)]);
+    if (r.depth_ft != null) tiles.push(["Lot Depth", ft(r.depth_ft)]);
+    if (r.frontage_ft != null) tiles.push(["Frontage", ft(r.frontage_ft)]);
+    if (D.screened && pathName(D, C)) tiles.push(["Best Path", pathName(D, C)]);
+    return '<div class="lr-verdict ' + v.st + '"><div class="lr-verdict-h">' + (v.st === "na" ? "" : ICON[v.st === "pass" ? "pass" : v.st === "fail" ? "fail" : "review"]) + "<span>" + esc(v.head) + '</span></div><p class="lr-verdict-t">' + esc(v.t) + "</p>" +
+      (reasons.length ? '<ul class="lr-reasons">' + reasons.slice(0, 4).map(function (t) { return "<li>" + esc(t) + "</li>"; }).join("") + "</ul>" : "") + "</div>" +
+      '<dl class="lr-tiles">' + tiles.map(function (t) { return "<div><dt>" + esc(t[0]) + "</dt><dd>" + esc(t[1]) + "</dd></div>"; }).join("") + "</dl>";
   }
-  function sec(id, letter, name, body) {
-    return '<section id="lr-' + id + '"><div class="lr-sec-h"><h2><small>' + letter + "</small>" + name + '</h2><button type="button" aria-expanded="true" aria-label="Collapse">▾</button></div><div class="lr-sec-b">' + body + "</div></section>";
+  function pathsHTML(D) {
+    var RU = D.rules, a = RU.std, b = RU.small, P = D.paths, ok = RU.smallOk;
+    var res = function (gr) { return gr === "pass" ? pill("pass", "Feasible") : gr === "close" ? pill("review", "Close to a limit") : pill("fail", "Does not fit"); };
+    var stdHow = P.std.kind === "flag lot" ? "Flag lot" + (P.std.pole ? ", " + P.std.pole + " ft pole" : "") : P.std.kind ? "Side by side split" : "";
+    var smHow = P.small && P.small.lots ? "Lots of " + sf(P.small.lots.a) + " and " + sf(P.small.lots.b) : "";
+    var rowsA = [["Lot area", sf(a.area), sf(b.area)], ["Lot width", ft(a.width), ft(b.width)],
+      ["Yards (street, side, rear)", a.street + ", " + a.side + " and " + a.rear + " ft", b.street + ", " + b.side + " and " + b.rear + " ft"]];
+    if (a.total != null) rowsA.push(["Side yards, total", ft(a.total), "No total required"]);
+    rowsA.push(["House size", "No limit; " + f0(D.rules.cap) + " heated sf with a 12 ft pole", f0(b.footprint) + " sf footprint; " + f0(b.heated) + " heated sf"]);
+    var stdSec = a.src && a.src.area ? a.src.area.section : "Sec. 7.1.2B";
+    var head = '<tr><th></th><th>Standard<span class="lr-sec">' + esc(stdSec) + "</span></th>" + (ok ? '<th>Small Lot Option<span class="lr-sec">Sec. 7.1.2C</span></th>' : "") + "</tr>";
+    var body = (D.screened ? '<tr class="lr-paths-res"><td>This lot</td><td>' + res(P.std.grade) + (stdHow ? '<span class="lr-k">' + esc(stdHow) + "</span>" : "") + "</td>" +
+      (ok ? "<td>" + (P.small ? res(P.small.grade) + (smHow ? '<span class="lr-k">' + esc(smHow) + "</span>" : "") : "") + "</td>" : "") + "</tr>" : "") +
+      rowsA.map(function (r) { return "<tr><td>" + esc(r[0]) + "</td><td>" + esc(r[1]) + "</td>" + (ok ? "<td>" + esc(r[2]) + "</td>" : "") + "</tr>"; }).join("");
+    return '<table class="lr-t lr-paths"><thead>' + head + "</thead><tbody>" + body + "</tbody></table>" +
+      (ok ? '<p class="lr-k">The Small Lot Option also needs a plat note, two trees and one sustainable feature (Sec. 7.1.2C.4 and C.5).</p>' : '<p class="lr-k">Small Lot Option: ' + esc(RU.smallWhy) + "</p>") +
+      (P.clusterOk ? '<p class="lr-k">At two acres or more, a cluster subdivision with common open space is also possible (Sec. 6.7).</p>' : "");
   }
   function constraintsHTML(D) {
-    var s = D.site, Q = D.quotes, q = function (id) { return Q[id] ? "“" + Q[id].q + "”" : ""; }, rows = [];
-    var err = function (k) { return s.errors[k] ? "Could not be checked (" + esc(s.errors[k]) + "). Verify." : null; };
-    var water = s.dist_stream == null && s.dist_water == null ? "No mapped stream or water body within 600 ft." :
-      [s.dist_stream != null ? "Nearest mapped stream " + f0(s.dist_stream) + " ft" : "", s.dist_water != null ? "nearest mapped water body" + (s.water_names.length ? " (" + s.water_names.join(", ") + ")" : "") + " " + f0(s.dist_water) + " ft" : ""].filter(Boolean).join("; ") + ".";
-    rows.push(["Streams and buffers", "<details><summary>UDO text</summary><p>Sec. 8.5.4B.1: " + esc(q("stream_buffer_table")) + " Sec. 8.5.4C.1: " + esc(q("stream_buffer_measure")) + "</p></details>",
-      err("hydro_lines") || esc(water),
-      esc(s.near_water ? "A mapped stream or water body is within " + STREAM_NEAR_FT + " ft. Buffer widths depend on the stream type, tier and watershed (Sec. 8.5.4B table), plus a 10 ft setback. This report draws " + BUFFER_FT + " ft and keeps it out of the buildable area. Mapped streams are approximate; a stream determination may be required."
-        : "No mapped stream is within " + STREAM_NEAR_FT + " ft, so no buffer reaches the lot and the buildable area is unchanged. Mapped streams are approximate; a stream determination may be required.")]);
-    var fz = s.flood_here.length ? "Flood zone" + (s.flood_here.length > 1 ? "s" : "") + " on the lot: " + s.flood_here.join(", ") + "." : "No flood zone mapped on the lot.";
-    rows.push(["Flood zones", "", err("flood_dev") || esc(fz + (s.dist_sfha != null ? " The nearest regulated flood zone is " + (s.dist_sfha < 1 ? "on the lot" : f0(s.dist_sfha) + " ft away") + "." : " No regulated flood zone within 600 ft.")),
-      esc(s.flood_sfha_area > 1 ? "Part of the lot is in a regulated flood zone: building there is restricted. Verify with Durham Stormwater and a surveyor." : s.dist_sfha != null && s.dist_sfha < 150 ? "No floodplain on the lot, but close enough that a surveyor should confirm the flood zone line." : "No floodplain limits on the lot.")]);
-    var cont = s.contours_on.length ? (s.contours_on.length === 1 ? "Only the " + s.contours_on[0] + " ft contour crosses the lot." : "Contours from " + s.contours_on[0] + " to " + s.contours_on[s.contours_on.length - 1] + " ft cross the lot.") : "No 2 ft contour crosses the lot.";
-    rows.push(["Slopes and contours", "", err("steep") || esc((s.steep_on ? "Steep slopes (25% or more) are mapped on the lot." : s.steep_near ? "Steep slopes within 200 ft, not on the lot." : "No steep slopes (25% or more) within 200 ft.") + " " + cont),
-      esc(s.steep_on ? "Steep slope rules may limit where the house can go; verify." : s.contours_on.length > 1 ? "About " + (s.contours_on[s.contours_on.length - 1] - s.contours_on[0]) + " ft of fall across the lot." : "A nearly flat lot.")]);
-    rows.push(["Watershed protection overlay", "<details><summary>UDO text</summary><p>Sec. 8.7.2B.1: " + esc(q("watershed_impervious")) + " Table row: " + esc(q("watershed_fjb_eb_limits")) + ". Sec. 8.7.2A.2: " + esc(q("watershed_fjb_eb_lots")) + " Sec. 8.7.3C: " + esc(q("watershed_stormwater_exempt")) + "</p></details>",
-      err("watershed") || esc(s.watershed ? s.watershed + " (" + s.watershed_code + ")." : "Not in a watershed protection overlay."), '<span id="lr-cons-imp">' + impText(D, null) + "</span>"]);
-    rows.push(["Stormwater regulatory basin", "", err("basins") || esc(s.basin ? s.basin + "." : "None mapped."), esc(s.basin ? s.basin + " rules may apply to new development; verify stormwater requirements with Durham Stormwater." : "Verify stormwater requirements with Durham Stormwater.")]);
-    rows.push(["Public stormwater infrastructure", "", s.sw_known ? esc(s.sw_count ? s.sw_count + " public pipe, structure, channel or control facilit" + (s.sw_count === 1 ? "y" : "ies") + " within 200 ft." : "No public pipes, structures, channels or control facilities within 200 ft.") : "Could not be checked. Verify.",
-      esc(s.sw_count ? "Turn on the stormwater layer in the Site plan to see where they run; easements may apply." : "None to work around on the map.")]);
-    rows.push(["Historic districts", "", esc(s.historic_local ? "In a local historic district." : s.historic_national ? "In a National Register historic district." : "Not in a local or national historic district."),
-      esc(s.historic_local ? "Local historic district review (a certificate of appropriateness) is likely." : s.historic_national ? "National Register listing alone does not add local review; verify." : "No historic review expected.")]);
-    rows.push(["Neighborhood Protection Overlay", "", esc(s.npo ? "In a Neighborhood Protection Overlay." : "Not in an NPO."), esc(s.npo ? "The overlay can change yards and lot sizes; verify with Planning." : "No overlay changes to yards or lot sizes.")]);
-    var zl = s.zoning.map(function (z) { return z[0]; }).join(", ");
-    rows.push(["Zoning and tier", "", esc((zl || D.rules.zoning) + (s.zoning.length > 1 ? " (split zoning)" : " over the whole lot") + "; " + cap1(String(D.rules.tier || "unknown").toLowerCase()) + " Tier."),
-      esc(D.screened ? "The rules in this report apply" + (D.rules.reducedOk ? "; the reduced pole option is available." : "; the reduced pole option is not available in this tier.") : "Lotline screens " + "RU-5 and RU-5(2) lots only for now.")]);
-    rows.push(["Soils", "", esc(s.soils.length ? "Map unit" + (s.soils.length > 1 ? "s " : " ") + s.soils.map(function (z) { return z[0]; }).join(", ") + " (Durham soils layer)." : "No soils data."), "Not a limit by itself; verify suitability with a soils report if needed."]);
-    rows.push(["Sewer and water lines", "", "Not available, verify. Durham does not publish these lines.", "Confirm public sewer and water can serve the new lot."]);
-    return "<table class='lr-t'><thead><tr><th>Constraint</th><th>What the map shows</th><th>What it means for this lot</th></tr></thead><tbody>" +
-      rows.map(function (r) { return "<tr><td><b>" + r[0] + "</b>" + r[1] + "</td><td>" + r[2] + "</td><td>" + r[3] + "</td></tr>"; }).join("") + "</tbody></table>";
+    var s = D.site, tiles = [];
+    var add = function (st, name, text, sec) { tiles.push('<div class="lr-con ' + st + '"><div class="lr-con-h"><b>' + esc(name) + "</b>" + pill(st, { pass: "Clear", review: "Review", fail: "Limits the split" }[st]) + "</div><p>" + esc(text) + "</p>" + (sec ? '<span class="lr-sec">' + esc(sec) + "</span>" : "") + "</div>"); };
+    var bw = s.buffer;
+    if (bw) {
+      var nearest = [s.dist_stream, s.dist_water].filter(function (v) { return v != null; });
+      var dmin = nearest.length ? Math.min.apply(null, nearest) : null;
+      var width = bw.same ? bw.w + " ft buffer" : bw.w + " ft buffer (" + bw.i + " ft if the stream is intermittent)";
+      var cover = function (a) { return a >= 0.99 * D.parcel.lot_area ? "the whole lot" : sf(a) + " of the lot"; };
+      var how = " Drawn from the mapped stream line; the UDO measures from the top of the bank, a few feet farther out.";
+      if (s.buffer_on_lot > 1) add("review", "Stream Buffer", "A " + width + " and its 10 ft building setback cover " + cover(s.setback_on_lot) + "." + how, "Sec. 8.5.4 and 8.5.9C");
+      else if (s.setback_on_lot > 1) add("review", "Stream Buffer", "The 10 ft setback outside a " + width + " reaches " + cover(s.setback_on_lot) + "." + how, "Sec. 8.5.4 and 8.5.9C");
+      else if (dmin != null) add("pass", "Stream Buffer", "The nearest mapped stream or pond is " + ft(dmin) + " away. Its " + bw.w + " ft buffer does not reach the lot.", "Sec. 8.5.4");
+      else add("pass", "Stream Buffer", "No mapped stream or pond within 600 ft.", "Sec. 8.5.4");
+    }
+    if (s.flood_known) {
+      if (s.flood_on_lot > 1) add("fail", "Flood Zone", "About " + sf(s.flood_on_lot) + " of the lot is in a regulated flood zone, where building is restricted.", "Sec. 8.4");
+      else if (s.dist_flood != null && s.dist_flood < 150) add("review", "Flood Zone", "A regulated flood zone is " + ft(s.dist_flood) + " from the lot. A surveyor should confirm the line.", "Sec. 8.4");
+      else add("pass", "Flood Zone", "No regulated flood zone on or near the lot.", "Sec. 8.4");
+    }
+    if (s.steep_known) {
+      var fall = s.contours_on.length > 1 ? " About " + (s.contours_on[s.contours_on.length - 1] - s.contours_on[0]) + " ft of fall across the lot." : "";
+      add(s.steep_on ? "review" : "pass", "Steep Slopes", (s.steep_on ? "Slopes of 25% or more are mapped on the lot and may limit where the house goes." : "No slopes of 25% or more on the lot.") + fall, "Sec. 8.8");
+    }
+    if (s.watershed_known) {
+      if (s.watershed_code) add("review", "Watershed Overlay", s.watershed + " (" + s.watershed_code + "). " + (/^(F\/J-B|E-B)/.test(s.watershed_code) ? "Impervious surface is limited to 24%, or 70% with the high density option." : "Impervious limits depend on the tier; confirm with Planning."), "Sec. 8.7");
+      else add("pass", "Watershed Overlay", "Not in a watershed protection overlay.", "Sec. 8.7");
+    }
+    add(s.historic_local ? "review" : "pass", "Historic District", s.historic_local ? "In a local historic district. A certificate of appropriateness is likely needed." : "Not in a local historic district.", "Sec. 4.10");
+    add(s.npo ? "review" : "pass", "Neighborhood Protection", s.npo ? "In a Neighborhood Protection Overlay, which can change yards and lot sizes." : "Not in a Neighborhood Protection Overlay.", "Sec. 4.6");
+    if (s.sw_known) add(s.sw_count ? "review" : "pass", "Public Stormwater", s.sw_count ? s.sw_count + " public " + (s.sw_count > 1 ? "pipes, structures or channels are" : "pipe, structure or channel is") + " within 200 ft. Easements may apply." : "No public stormwater pipes or channels within 200 ft.", "");
+    if (s.split_zoning.length > 1) add("review", "Split Zoning", "The lot is zoned " + s.split_zoning.join(" and ") + ".", "");
+    if (s.corner) add("review", "Corner Lot", "The lot has two street sides. Confirm with Planning which yard is the street yard.", "");
+    return '<div class="lr-cons">' + tiles.join("") + "</div>";
   }
-  function lotDataHTML(D) {
-    var r = D.screen, p = D.parcel;
-    var chk = D.checks.map(function (c) { return "<tr><td>" + esc(c.c) + "</td><td>" + esc(c.r) + '</td><td class="nw">' + (c.ok === true ? '<span class="lr-pill yes">OK</span>' : c.ok === false ? '<span class="lr-pill no">Check</span>' : '<span class="lr-pill na">Note</span>') + "</td></tr>"; }).join("");
-    return '<div class="lr-grid2"><div><h4>Existing lot</h4><table class="lr-t"><tbody>' +
-      "<tr><td>Area (measured, State Plane feet)</td><td class='num'>" + f0(p.lot_area) + " sf (" + (p.lot_area / 43560).toFixed(3) + " acres)</td></tr>" +
-      "<tr><td>Street frontage</td><td class='num'>" + (r.frontage_ft != null ? f0(r.frontage_ft) + " ft" : "Not found") + "</td></tr>" +
-      "<tr><td>Width at the street yard line</td><td class='num'>" + (r.lot_width_ft != null ? f0(r.lot_width_ft) + " ft" : "Not measured") + "</td></tr>" +
-      "<tr><td>Depth</td><td class='num'>" + (r.depth_ft != null ? f0(r.depth_ft) + " ft" : "Not measured") + "</td></tr>" +
-      "<tr><td>Recorded plat</td><td class='num'>" + (p.plat_book ? "Book " + esc(p.plat_book) + ", Page " + esc(p.plat_page) : "Not in county records") + "</td></tr></tbody></table>" +
-      '<h4>Proposed lots (proposed layout)</h4><table class="lr-t"><tbody id="lr-proposed-lots"></tbody></table>' +
-      '<h4>Buildings</h4><table class="lr-t"><tbody>' +
-      "<tr><td>Existing house footprint (county outline)</td><td class='num'>" + (D.house_sf ? f0(D.house_sf) + " sf" : "None found") + "</td></tr>" +
-      "<tr><td>Existing house heated area (county records)</td><td class='num'>" + (p.heated ? f0(p.heated) + " sf" : "Not available") + "</td></tr>" +
-      "<tr><td>Other buildings on the lot (sheds, garages)</td><td class='num'>" + D.sheds.length + "</td></tr></tbody></table>" +
-      '<h4>Assessed values (Durham County)</h4><table class="lr-t"><tbody>' +
-      "<tr><td>Land</td><td class='num'>" + money(p.land) + "</td></tr><tr><td>Building</td><td class='num'>" + money(p.bldg) + "</td></tr>" +
-      "<tr><td>Other buildings</td><td class='num'>" + money(p.obldg) + "</td></tr><tr><td><b>Total</b></td><td class='num'><b>" + money(p.total) + "</b></td></tr></tbody></table></div>" +
-      '<div><h4>Accuracy checks</h4><p class="lr-k" style="margin-top:0"><b>Lot lines are from county tax maps and may differ from a survey by several feet.</b></p>' +
-      '<table class="lr-t lr-check"><thead><tr><th>Check</th><th>Result</th><th></th></tr></thead><tbody>' + chk + "</tbody></table></div></div>";
-  }
-  function nextHTML(D) {
-    var Q = D.quotes, p = D.parcel, r = D.screen, steps = [];
-    steps.push("Visit the site: confirm the house outline (decks, porches, additions), any sheds, and where the driveway runs.");
-    if (p.plat_book) steps.push("Pull the recorded plat (Book " + p.plat_book + ", Page " + p.plat_page + ") from the Durham County Register of Deeds and compare frontage and depth.");
-    steps.push("Order a boundary survey with the house, driveway and any accessory buildings located.");
-    steps.push("Confirm sewer and water service for the new lot with Durham Water Management.");
-    if (D.site.near_water) steps.push("Ask for a stream determination before relying on the buildable area.");
-    if (r.flood || D.site.flood_sfha_area > 1) steps.push("Have a surveyor locate the flood zone line.");
-    steps.push("Ask Durham Planning for a pre-submittal meeting on a minor subdivision" + (D.proposed.mode === "flag" ? " with a flag lot" + (D.proposed.poleW < D.rules.poleStd ? " (reduced pole)" : "") + ", including the driveway sharing rule" : "") + (D.site.watershed_code ? " and the watershed impervious limit" : "") + ".");
-    return '<div class="lr-grid2"><div><h4>Not checked by this screen</h4><ul class="lr-plain">' +
-      "<li><b>Sewer and water:</b> whether the new lot can be served, and whether a lateral or easement is needed.</li>" +
-      "<li><b>Easements:</b> recorded utility, drainage or access easements are not on the tax map.</li>" +
-      "<li><b>Deed restrictions:</b> covenants or private restrictions on further subdivision.</li>" +
-      "<li><b>Survey:</b> lot lines are county tax map lines; a boundary survey may show different dimensions.</li>" +
-      "<li><b>Trees:</b> tree preservation and tree coverage rules.</li>" +
-      "<li><b>House outline:</b> the county's building outline can leave out decks, porches and recent additions.</li>" +
-      (Q.alley_access ? "<li><b>Alley access:</b> “" + esc(Q.alley_access.q) + "” (" + esc(Q.alley_access.s) + "). No alley was checked.</li>" : "") +
-      "<li><b>Fire access and addressing</b> for a house set back from the street.</li>" +
-      "<li><b>Building code:</b> anything beyond the R302.1 note, verify with designer.</li></ul></div>" +
-      '<div><h4>Next steps</h4><ol class="lr-plain">' + steps.map(function (t) { return "<li>" + esc(t) + "</li>"; }).join("") + "</ol></div></div>";
+  function moreHTML(D) {
+    var steps = ["Visit the site to confirm the house outline, sheds and driveway.", "Compare the frontage and depth with the recorded plat at the Register of Deeds.",
+      "Order a boundary survey showing the house, driveway and accessory buildings.", "Confirm sewer and water service for the new lot with Durham Water Management."];
+    if (D.site.buffer && (D.site.buffer_on_lot > 1 || D.site.setback_on_lot > 1)) steps.push("Ask for a stream determination before relying on the buildable area.");
+    if (D.site.flood_on_lot > 1 || (D.site.dist_flood != null && D.site.dist_flood < 150)) steps.push("Have a surveyor locate the flood zone line.");
+    steps.push("Request a pre-submittal meeting with Durham Planning for a minor subdivision" + (D.proposed.mode === "flag" ? " with a flag lot" : "") + ".");
+    var chk = D.checks.map(function (c) { return "<tr><td>" + esc(c.c) + "</td><td>" + esc(c.r) + '</td><td class="nw">' + pill(c.ok ? "pass" : "fail", c.ok ? "OK" : "Check") + "</td></tr>"; }).join("");
+    return '<div class="lr-more-grid"><div><h3>Next Steps</h3><ol class="lr-plain">' + steps.map(function (t) { return "<li>" + esc(t) + "</li>"; }).join("") + "</ol></div>" +
+      '<div><h3>Not Checked by This Screen</h3><ul class="lr-plain"><li>Recorded easements and deed restrictions.</li><li>Sewer and water service.</li><li>Tree preservation and tree coverage.</li>' +
+      "<li>Lot area averaging and density limits.</li><li>Fire access and addressing for a house set back from the street.</li></ul></div>" +
+      '<div><h3>Data Accuracy</h3><table class="lr-t lr-check"><tbody>' + chk + "</tbody></table></div></div>";
   }
   function pageHTML(D, opts) {
-    var r = D.screen, RU = D.rules, scr = D.screened, hasHouse = !!D.house;
-    var draft = RU.draft ? '<div class="lr-draft"><b>Draft rules.</b> The rule values are taken word for word from the Durham UDO (pages last amended ' + esc(RU.amended) + ") but have not yet been reviewed and approved for use in screening.</div>" : "";
-    var flags = opts.ruleFlags ? '<div class="lr-draft"><b>Rules may be out of date, review.</b> The weekly UDO check found changes to ' + opts.ruleFlags + " rule" + (opts.ruleFlags > 1 ? "s" : "") + ".</div>" : "";
-    var key = KEY.filter(function (k) { return (k[0] !== "buffer" || D.buffers.length) && (k[0] !== "exist" || hasHouse) && (k[0] !== "shed" || D.sheds.length) && (scr || ["lot", "parcels", "exist", "shed", "buffer"].indexOf(k[0]) >= 0); })
-      .map(function (k) { return '<li><i class="lr-sw ' + k[0] + '"></i>' + esc(k[1]) + "</li>"; }).join("");
-    var plan = '<div class="lr-plan"><div class="lr-mapcol"><div class="lr-mapwrap">' +
-      '<div class="lr-map-top"><div class="lr-seg"><button type="button" data-base="street" aria-pressed="true">Street map</button><button type="button" data-base="aerial" aria-pressed="false">2025 aerial</button></div>' +
-      '<div class="lr-seg"><button type="button" id="lr-meas" aria-pressed="' + (opts.keep.meas ? "true" : "false") + '">Measurements</button></div></div>' +
-      '<div class="lr-north" title="North"><svg viewBox="0 0 20 28"><path d="M10 0 L18 18 L10 13 L2 18 Z" fill="#fff"/><text x="10" y="27.5" text-anchor="middle" font-size="9" font-weight="700" fill="#fff" font-family="Arial">N</text></svg></div>' +
-      '<div id="lr-map" role="application" aria-label="Interactive site plan"></div>' +
-      '<div class="lr-key" aria-label="Key"><h3>Key</h3><ul>' + key + "</ul></div></div>" +
-      '<div id="lr-parcel-badge" class="lr-badge amber">Checking against Durham\'s parcel layer…</div>' +
-      '<p class="lr-k" style="margin:6px 0 0">' + (scr ? "Drag the purple house to move it and the white dot to rotate it; drag the red dashed line to move the new lot line. " : "") + "Every measurement is made in NC State Plane feet (EPSG:2264), never in web map coordinates. Street map, 2025 aerial and all layers: City and County of Durham GIS.</p></div>" +
-      '<div class="lr-side"><div class="lr-box" id="lr-live"></div>' +
-      (scr ? '<div class="lr-box"><h3>Customize</h3>' +
-        '<div class="lr-radio" role="radiogroup" aria-label="Split type">' +
-        '<label' + (hasHouse ? "" : ' class="off"') + '><input type="radio" name="lr-mode" value="flag"' + (hasHouse ? "" : " disabled") + "> Flag lot" + (hasHouse ? "" : ' <span class="lr-off-tag">needs an existing house</span>') + "</label>" +
-        '<label><input type="radio" name="lr-mode" value="side"> Side-by-side split</label>' +
-        '<label class="off"><input type="radio" name="lr-mode" value="small" disabled> Small Lot Option <span class="lr-off-tag">off until approved</span></label></div>' +
-        "<div data-lr-flag>" +
-        '<div class="lr-fld"><span>Pole width</span><div class="lr-seg"><button type="button" data-pw="' + RU.poleRed + '">' + RU.poleRed + ' ft reduced</button><button type="button" data-pw="' + RU.poleStd + '">' + RU.poleStd + " ft standard</button></div></div>" +
-        '<p class="lr-hint cap" id="lr-cap-note">A ' + RU.poleRed + " ft pole caps the rear house at " + f0(RU.cap) + " heated sf and the lesser of " + RU.capStories + " stories or " + RU.capHeight + " ft, and needs a plat note and one sustainable feature (Sec. 6.12.5A.2).</p>" +
-        '<div class="lr-fld"><span>Pole side</span><div class="lr-seg"><button type="button" data-ps="left">left</button><button type="button" data-ps="right">right</button></div></div>' +
-        '<div class="lr-fld"><span>Shared driveway</span><div class="lr-seg"><button type="button" data-sh="1">Yes</button><button type="button" data-sh="0">No</button></div></div>' +
-        '<div class="lr-fld"><span>New lot line, ft from the street</span><input id="lr-in-line" type="number" step="0.5"><input id="lr-rg-line" type="range" step="0.5"></div></div>' +
-        '<div data-lr-side hidden><div class="lr-fld"><span>New lot line, ft from the ' + (D.east_is_plus_x ? "west" : "east") + ' line</span><input id="lr-in-split" type="number" step="0.5"><input id="lr-rg-split" type="range" step="0.5"></div></div>' +
-        '<h3 style="margin-top:12px">New house</h3>' +
-        '<div class="lr-fld"><span>Footprint width, ft</span><input id="lr-in-w" type="number" min="10" max="80" step="1"></div>' +
-        '<div class="lr-fld"><span>Footprint depth, ft</span><input id="lr-in-d" type="number" min="10" max="80" step="1"></div>' +
-        '<div class="lr-fld"><span>Rotation, degrees</span><input id="lr-in-rot" type="number" min="-180" max="180" step="1"><input id="lr-rg-rot" type="range" min="-180" max="180" step="1"></div>' +
-        '<div class="lr-fld"><span>Heated square feet</span><input id="lr-in-heated" type="number" min="300" step="10"></div>' +
-        '<div class="lr-fld"><span>Stories</span><input id="lr-in-stories" type="number" min="1" step="1"></div>' +
-        '<div class="lr-fld"><span>Height, ft</span><input id="lr-in-height" type="number" min="10" step="1"></div>' +
-        '<div id="lr-cap-msg" hidden></div>' +
-        '<p class="lr-hint lr-note warn" id="lr-fire-note" hidden>Fire-rated wall required (NC Residential Code R302.1), verify with designer.</p>' +
-        '<p class="lr-hint">Other building code items: verify with designer.</p>' +
-        '<div class="lr-reset-row" style="margin-top:12px"><button type="button" class="lr-btn pri" data-lr-reset>Reset to proposed layout</button></div></div>' +
-        '<div class="lr-box"><h3>Fixed by the UDO (not editable)</h3><div class="lr-locked">' +
-        [["Street yard", RU.street + " ft", "Sec. 7.1.2B, RU-5"], ["Side yard", RU.side + " ft", "Sec. 7.1.2B, RU-5; every flag lot line is a side yard (Sec. 6.12.5B)"], ["Rear yard", RU.rear + " ft", "Sec. 7.1.2B, RU-5"],
-         ["Minimum lot area", f0(RU.minArea) + " sf", "Sec. 7.1.2B, RU-5"], ["Minimum lot width", RU.minWidth + " ft", "Sec. 7.1.2B, RU-5"], ["Front lot width, reduced pole", RU.frontFlag + " ft", "Sec. 6.12.5A.2b"],
-         ["Pole width", RU.poleRed + " or " + RU.poleStd + " ft", "Sec. 6.12.5A.1 and A.2"]].map(function (x) { return "<span>" + x[0] + "</span><span>" + x[1] + '</span><span class="s">' + x[2] + "</span>"; }).join("") +
-        "</div></div>" : "") +
-      '<div class="lr-box" id="lr-layers-box"><h3>GIS layers</h3><div id="lr-layers"></div><p class="lr-hint">Layers are drawn live from Durham\'s map services with Durham\'s own colors. Mapped streams are approximate; a stream determination may be required.</p></div></div></div>';
-    var req = scr ? '<div class="lr-req-bar"><span id="lr-req-state"></span><span id="lr-req-count" class="lr-badge"></span></div>' +
-      '<table id="lr-req" class="lr-t"><thead><tr><th>Requirement</th><th>Section</th><th>Required</th><th>This proposal</th><th>Meets?</th></tr></thead><tbody></tbody></table>' +
-      '<p class="lr-k">“Condition” means the item is not a measurement the screen can pass or fail; it is met in the design, on the plat or by agreement. “Verify” means the answer depends on a choice or a review this screen cannot make.</p>'
-      : '<p class="lr-k">No requirements table: ' + esc(cap1((r.why || []).join("; ") || r.label)) + ".</p>";
-    var toc = [["summary", "Summary"], ["site", "Site plan"], ["requirements", "Requirements"], ["constraints", "Site constraints"], ["lotdata", "Lot data"], ["next", "Unknowns and next steps"], ["disclaimer", "Disclaimer"]];
-    return '<div class="lr"><nav class="lr-toc" aria-label="Report sections"><ol>' + toc.map(function (t, i) { return '<li><a href="#" data-to="#lr-' + t[0] + '"><span>' + "abcdefg"[i] + "</span>" + t[1] + "</a></li>"; }).join("") + "</ol>" +
-      '<div class="lr-prev">Built ' + esc(D.generated) + " from Durham's live GIS.</div></nav><div class=\"lr-main\">" +
-      '<div class="lr-top"><div><div class="lr-eyebrow">Preliminary subdivision screen</div><h1>' + esc(addrLine(D)) + "</h1>" +
-      '<div class="lr-meta"><span><b>PIN</b>' + esc(D.pin) + "</span><span><b>Zoning</b>" + esc(r.zoning || "Unknown") + "</span><span><b>Development tier</b>" + esc(cap1(String(r.tier || "unknown").toLowerCase())) + "</span>" +
-      "<span><b>Date screened</b>" + esc(D.generated) + "</span>" + (D.parcel.plat_book ? "<span><b>Plat</b>Book " + esc(D.parcel.plat_book) + ", Page " + esc(D.parcel.plat_page) + "</span>" : "") + "</div></div>" +
-      '<div class="lr-acts"><a class="lr-btn" href="' + esc(opts.back || "#/sourcing") + '">Back to Sourcing</a><button type="button" class="lr-btn" data-lr-print>Print or save as PDF</button></div></div>' + draft + flags +
-      sec("summary", "a", "Summary", '<div id="lr-summary-body">' + summaryHTML(D, null) + "</div>") +
-      sec("site", "b", "Site plan", plan) + sec("requirements", "c", "Requirements", req) + sec("constraints", "d", "Site constraints", constraintsHTML(D)) +
-      sec("lotdata", "e", "Lot data", lotDataHTML(D)) + sec("next", "f", "Unknowns and next steps", nextHTML(D)) +
-      sec("disclaimer", "g", "Disclaimer", '<p class="lr-disc"><b>Screen only. Not an approval. Lot lines are tax map lines, not a survey. Confirm with a surveyor and Durham Planning.</b></p>' +
-        '<p class="lr-k">Lot lines are from county tax maps and may differ from a survey by several feet. Map data: City and County of Durham GIS (parcels, buildings, streets, streams, flood zones, contours, slopes, overlays, soils, zoning, tiers, stormwater, 2025 aerial), read live when this report was built. Rules: Durham UDO' + (RU.amended ? ", pages last amended " + esc(RU.amended) : "") + ". No owner names or mailing addresses are used.</p>") +
-      "</div></div>";
+    var RU = D.rules, scr = D.screened, hasHouse = !!D.house;
+    var chips = ["<span><b>PIN</b>" + esc(D.pin) + "</span>", "<span><b>District</b>" + esc(RU.district || "None") + "</span>"];
+    if (RU.tier) chips.push("<span><b>Tier</b>" + esc(tierName(RU.tier)) + "</span>");
+    chips.push("<span><b>Screened</b>" + esc(D.generated) + "</span>");
+    var notes = [];
+    if (scr && RU.draft) notes.push("Draft rules: the numbers are quoted from the Durham UDO (amended " + esc(RU.amended) + ") and are awaiting review.");
+    if (opts.ruleFlags) notes.push("The weekly UDO check found changes to " + opts.ruleFlags + (opts.ruleFlags > 1 ? " rules" : " rule") + "; review before relying on this report.");
+    var hasWater = D.streams.length || D.water.length || D.buffers.length;
+    var keyItems = KEY.filter(function (k) {
+      if (k[0] === "pole") return scr && hasHouse;
+      if (k[0] === "house") return hasHouse;
+      if (k[0] === "shed") return D.sheds.length > 0;
+      if (k[0] === "stream") return D.streams.length + D.water.length > 0;
+      if (k[0] === "buffer" || k[0] === "setback") return D.buffers.length > 0;
+      if (k[0] === "split" || k[0] === "envelope" || k[0] === "fail") return scr;
+      return true;
+    });
+    var groups = GROUPS.filter(function (g) { return (g.id !== "stream" || hasWater) && (scr || ["lot", "house", "stream"].indexOf(g.id) >= 0) && (g.id !== "house" || hasHouse || D.sheds.length); });
+    var mapCard = '<section class="lr-card lr-site" id="lr-site"><div class="lr-card-h"><h2>Site Plan</h2><div class="lr-tools">' +
+      '<div class="lr-seg" role="group" aria-label="Base map"><button type="button" data-base="street" aria-pressed="' + (UI.base !== "aerial") + '">Street Map</button><button type="button" data-base="aerial" aria-pressed="' + (UI.base === "aerial") + '">2025 Aerial</button></div>' +
+      '<button type="button" class="lr-tog" id="lr-meas" aria-pressed="' + UI.meas + '"><span class="lr-switch"></span>Measurements</button>' +
+      '<details class="lr-dd"><summary>More Layers</summary><div class="lr-dd-b">' + MORE.map(function (L) { return '<label class="lr-chk"><input type="checkbox" data-more="' + L.id + '"> ' + esc(L.name) + "</label>"; }).join("") +
+      '<p class="lr-k">Drawn live by Durham in its own colors.</p></div></details></div></div>' +
+      '<div class="lr-layers" role="group" aria-label="Map layers">' + groups.map(function (g) { return '<button type="button" class="lr-tog" data-lr-layer="' + g.id + '" aria-pressed="' + !!UI[g.id] + '"><span class="lr-switch"></span>' + swatch(g.sw) + esc(g.name) + "</button>"; }).join("") + "</div>" +
+      '<div class="lr-mapbox"><div id="lr-map" role="application" aria-label="Interactive site plan"></div>' +
+      '<div class="lr-north" title="North" aria-hidden="true"><svg viewBox="0 0 20 28"><path d="M10 0 L18 18 L10 13 L2 18 Z" fill="#fff"/><text x="10" y="27.5" text-anchor="middle" font-size="9" font-weight="700" fill="#fff" font-family="Arial">N</text></svg></div></div>' +
+      '<div class="lr-legend">' + keyItems.map(function (k) { return "<span>" + swatch(k[2]) + esc(k[1]) + "</span>"; }).join("") + "</div>" +
+      '<p class="lr-mapfoot"><span id="lr-parcel-badge" class="lr-mapnote">Checking the outline against Durham\'s parcel layer.</span> ' + (scr ? "Drag the blue house or the dashed line to try other layouts. " : "") + "Measured in NC State Plane feet. Map data: City and County of Durham GIS.</p></section>";
+    var adjust = !scr ? "" : '<section class="lr-card"><div class="lr-card-h"><h2>Adjust Layout</h2><button type="button" class="lr-lnk" data-lr-reset>Reset</button></div>' +
+      '<div class="lr-fld lr-fld-st"><span>Split type</span><div class="lr-seg" role="group" aria-label="Split type">' +
+      '<button type="button" data-lr-mode="flag"' + (hasHouse ? "" : ' disabled title="A flag lot needs an existing house in front"') + ">Flag Lot</button>" +
+      '<button type="button" data-lr-mode="side">Side by Side</button>' +
+      '<button type="button" data-lr-mode="small"' + (RU.smallOk ? "" : ' disabled title="' + esc(RU.smallWhy) + '"') + ">Small Lot</button></div></div>" +
+      "<div data-lr-flag>" +
+      '<div class="lr-fld"><span>Pole width</span><div class="lr-seg" role="group" aria-label="Pole width"><button type="button" data-pw="' + RU.poleRed + '"' + (RU.reducedOk ? "" : ' disabled title="Allowed only in the Urban Tier, or with RU or RS-M zoning in the Suburban Tier"') + ">" + RU.poleRed + ' ft</button><button type="button" data-pw="' + RU.poleStd + '">' + RU.poleStd + " ft</button></div></div>" +
+      '<div class="lr-fld"><span>Pole side</span><div class="lr-seg" role="group" aria-label="Pole side"><button type="button" data-ps="left">West</button><button type="button" data-ps="right">East</button></div></div>' +
+      '<div class="lr-fld"><span>Shared driveway</span><div class="lr-seg" role="group" aria-label="Shared driveway"><button type="button" data-sh="1">Yes</button><button type="button" data-sh="0">No</button></div></div>' +
+      '<div class="lr-fld lr-fld-r"><span>New lot line, ft from the street</span><input id="lr-in-line" type="number" step="0.5" aria-label="New lot line, feet from the street"><input id="lr-rg-line" type="range" step="0.5" aria-label="New lot line position"></div></div>' +
+      '<div data-lr-side hidden><div class="lr-fld lr-fld-r"><span>New lot line, ft from the ' + (D.east_is_plus_x ? "west" : "east") + ' line</span><input id="lr-in-split" type="number" step="0.5" aria-label="New lot line position in feet"><input id="lr-rg-split" type="range" step="0.5" aria-label="New lot line position"></div></div>' +
+      '<div class="lr-fld lr-fld-3"><span>New house, ft</span><label>Width<input id="lr-in-w" type="number" min="10" max="80" step="1"></label><label>Depth<input id="lr-in-d" type="number" min="10" max="80" step="1"></label><label>Turn<input id="lr-in-rot" type="number" min="-180" max="180" step="1"></label></div>' +
+      '<div id="lr-capbox" hidden><div class="lr-fld lr-fld-3"><span>House size limits</span><label>Heated sf<input id="lr-in-heated" type="number" min="300" step="10"></label><label>Stories<input id="lr-in-stories" type="number" min="1" step="1"></label><label>Height, ft<input id="lr-in-height" type="number" min="10" step="1"></label></div><p id="lr-cap-msg" hidden></p></div></section>';
+    var live = !scr ? "" : '<section class="lr-card"><div class="lr-card-h"><h2>Proposed Layout</h2></div><div id="lr-live"></div></section>';
+    var paths = !D.isRes ? "" : '<section class="lr-card"><div class="lr-card-h"><h2>Subdivision Paths</h2></div>' + pathsHTML(D) + "</section>";
+    var req = !scr ? "" : '<section class="lr-card" id="lr-requirements"><div class="lr-card-h"><h2>Requirements</h2><div class="lr-req-bar"><span id="lr-req-state" class="lr-k"></span><span id="lr-req-count"></span></div></div>' +
+      '<div class="lr-tscroll"><table id="lr-req" class="lr-t lr-req"><thead><tr><th>Requirement</th><th>Required</th><th>This Layout</th><th>Result</th></tr></thead><tbody></tbody></table></div>' +
+      '<p class="lr-k">Condition: met in the design, on the plat or by agreement. Review: depends on a decision or review outside this screen.</p></section>';
+    return '<div class="lr"><header class="lr-top"><div><div class="lr-eyebrow">Subdivision Feasibility</div><h1>' + esc(addrLine(D)) + '</h1><div class="lr-meta">' + chips.join("") + "</div></div>" +
+      '<div class="lr-acts"><a class="lr-btn" href="' + esc(opts.back || "#/sourcing") + '">Back to Sourcing</a><button type="button" class="lr-btn" data-lr-print>Print or Save PDF</button></div></header>' +
+      (notes.length ? '<p class="lr-draft">' + notes.join(" ") + "</p>" : "") +
+      '<section class="lr-card lr-summary" id="lr-summary">' + summaryHTML(D, null) + "</section>" +
+      mapCard +
+      ((live + paths + adjust) ? '<div class="lr-row3">' + live + paths + adjust + "</div>" : "") +
+      req +
+      '<section class="lr-card" id="lr-constraints"><div class="lr-card-h"><h2>Site Constraints</h2></div>' + constraintsHTML(D) + "</section>" +
+      '<details class="lr-card lr-more"><summary><h2>Next Steps and Data Notes</h2></summary>' + moreHTML(D) + "</details>" +
+      '<p class="lr-disc">Screen only; not an approval. Lot lines are county tax map lines, not a survey, and may differ by several feet. Confirm with a surveyor and Durham Planning.</p></div>';
   }
 
   // ── public: open a report in an element ──────────────────────────────────────────────────────────────────────────
   function open(el, opts) {
     var pin = String(opts.pin || "").replace(/\D/g, "");
     var keep = CACHE[pin] || (CACHE[pin] = { status: "new" });
-    keep.meas = keep.meas || false;
     var show = function () {
       if (!document.body.contains(el)) return;
-      el.innerHTML = pageHTML(keep.D, { back: opts.back, ruleFlags: opts.ruleFlags, keep: keep });
-      if (!keep.D.M) { el.querySelector("#lr-map").innerHTML = '<div class="lr-empty">The map could not be drawn: Durham\'s parcel layer did not answer, so the drawing could not be lined up. The numbers below are unaffected.</div>'; }
-      try { keep.api = keep.D.M ? mount(el.querySelector(".lr"), keep.D, keep) : null; } catch (e) { el.querySelector("#lr-live").innerHTML = '<div class="lr-live-h bad">The site plan hit an error</div><p class="lr-note">' + esc(e.message) + "</p>"; }
+      keep.summaryDone = false;
+      el.innerHTML = pageHTML(keep.D, { back: opts.back, ruleFlags: opts.ruleFlags });
+      if (!keep.D.M) { el.querySelector("#lr-map").innerHTML = '<div class="lr-empty">The drawing could not be lined up because Durham\'s parcel layer did not answer. The numbers are unaffected.</div>'; }
+      try { keep.api = keep.D.M ? mount(el.querySelector(".lr"), keep.D, keep) : null; }
+      catch (e) { var lv = el.querySelector("#lr-live"); if (lv) lv.innerHTML = '<p class="lr-note">The site plan could not be drawn: ' + esc(e.message) + "</p>"; if (window.console) console.error(e); }
       window.LOTREPORT = keep;
     };
     if (keep.status === "ready") { show(); return Promise.resolve(keep); }
     var progress = function (t) { if (document.body.contains(el)) el.innerHTML = '<div class="lr-loading"><div class="lr-spin"></div><b>' + esc(t) + "</b><p>Reading Durham's live GIS and measuring in State Plane feet. This takes a few seconds.</p></div>"; };
-    if (!/^\d{10}$/.test(pin)) { el.innerHTML = '<div class="lr-loading"><b>That doesn\'t look like a Durham County PIN.</b></div>'; return Promise.resolve(keep); }
+    if (!/^\d{10}$/.test(pin)) { el.innerHTML = '<div class="lr-loading"><b>That is not a Durham County PIN.</b></div>'; return Promise.resolve(keep); }
     if (keep.status === "loading") return keep.promise.then(function () { show(); return keep; });
     keep.status = "loading";
     keep.promise = gather(pin, progress).then(function (Graw) {
@@ -1138,11 +1288,12 @@
       });
     }).catch(function (e) {
       keep.status = "new";
-      if (document.body.contains(el)) el.innerHTML = '<div class="lr-loading err"><b>The report couldn\'t be built.</b><p>' + esc(e.message || e) + '</p><p><a class="lr-btn" href="' + esc(opts.back || "#/sourcing") + '">Back to Sourcing</a></p></div>';
+      if (document.body.contains(el)) el.innerHTML = '<div class="lr-loading err"><b>The report could not be built.</b><p>' + esc(e.message || e) + '</p><p><a class="lr-btn" href="' + esc(opts.back || "#/sourcing") + '">Back to Sourcing</a></p></div>';
+      if (window.console) console.error(e);
       return keep;
     });
     return keep.promise;
   }
 
-  window.LotReport = { open: open, search: search, gather: gather, build: build, cache: CACHE, _query: query };
+  window.LotReport = { open: open, search: search, gather: gather, build: build, cache: CACHE, ui: UI, _query: query };
 })();
