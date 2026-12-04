@@ -975,20 +975,12 @@
       $("#lr-req-state").innerHTML = isProposed() ? "Showing the proposed layout." : "Showing your changes. <button type='button' class='lr-lnk' data-lr-reset>Reset to the proposed layout</button>";
       $("#lr-req-count").innerHTML = n ? pill("fail", n + (n > 1 ? " rules not met" : " rule not met")) : rv ? pill("review", rv + " to review") : pill("pass", "All rules met");
     }
-    function panel(C) {
+    function panel(C) {                     // the layout's status; every number is in the Requirements table below
       var box = $("#lr-live"); if (!box || S.mode === "none") return;
       var n = C.issues.length;
-      var kv = C.mode === "flag"
-        ? [["Front lot", sf(C.frontArea)], ["Rear lot", sf(C.rearArea)], ["Front lot width", f1(C.frontWidth) + " ft"], ["Rear lot width", f1(C.rearWidth) + " ft"],
-           ["Pole", S.poleW + " ft by " + f0(C.poleLen) + " ft"], ["Rear yard, existing house", f1(C.rearYard) + " ft"], ["Existing house to pole", C.gap > 0 ? f1(C.gap) + " ft" : "Overlaps"],
-           ["New house to nearest line", C.inRear ? f1(C.newSetback) + " ft" : "Outside the lot"]]
-        : [[EXIST ? "Lot with the house" : "First lot", sf(C.lotA)], [EXIST ? "New lot" : "Second lot", sf(C.lotB)], ["Lot widths", f1(C.widthA) + " and " + f1(C.widthB) + " ft"]]
-          .concat(EXIST ? [["Existing house to new line", C.crosses ? "Crosses the line" : f1(C.exToSplit) + " ft"]] : []);
-      kv.push(["New house footprint", S.house.w + " by " + S.house.d + " ft"]);
       box.innerHTML = '<div class="lr-live-h">' + (n ? pill("fail", n + (n > 1 ? " rules not met" : " rule not met")) : pill("pass", "Meets the screened rules")) +
         '<span class="lr-k">' + esc({ flag: "Flag lot", side: "Side by side split", small: "Small Lot Option split" }[S.mode]) + "</span></div>" +
         (n ? '<ul class="lr-iss">' + C.issues.map(function (i) { return "<li>" + esc(i) + ".</li>"; }).join("") + "</ul>" : "") +
-        '<dl class="lr-kv">' + kv.map(function (k) { return "<dt>" + esc(k[0]) + "</dt><dd>" + esc(k[1]) + "</dd>"; }).join("") + "</dl>" +
         (C.fire.length ? '<p class="lr-note">Walls within 5 ft of a lot line need a fire rating (NC Residential Code R302.1). Confirm with the designer.</p>' : "") +
         C.notes.map(function (t) { return '<p class="lr-note">' + esc(t) + "</p>"; }).join("");
       sync();
@@ -1159,7 +1151,7 @@
   }
   function constraintsHTML(D) {
     var s = D.site, tiles = [];
-    var add = function (st, name, text, sec) { tiles.push('<div class="lr-con ' + st + '"><div class="lr-con-h"><b>' + esc(name) + "</b>" + pill(st, { pass: "Clear", review: "Review", fail: "Limits the split" }[st]) + "</div><p>" + esc(text) + "</p>" + (sec ? '<span class="lr-sec">' + esc(sec) + "</span>" : "") + "</div>"); };
+    var add = function (st, name, text, sec) { tiles.push('<tr class="' + st + '"><td class="lr-req-name"><b>' + esc(name) + "</b>" + (sec ? '<span class="lr-sec">' + esc(sec) + "</span>" : "") + "</td><td>" + esc(text) + '</td><td class="nw">' + pill(st, { pass: "Clear", review: "Review", fail: "Limits the split" }[st]) + "</td></tr>"); };
     var bw = s.buffer;
     if (bw) {
       var nearest = [s.dist_stream, s.dist_water].filter(function (v) { return v != null; });
@@ -1190,7 +1182,7 @@
     if (s.sw_known) add(s.sw_count ? "review" : "pass", "Public Stormwater", s.sw_count ? s.sw_count + " public " + (s.sw_count > 1 ? "pipes, structures or channels are" : "pipe, structure or channel is") + " within 200 ft. Easements may apply." : "No public stormwater pipes or channels within 200 ft.", "");
     if (s.split_zoning.length > 1) add("review", "Split Zoning", "The lot is zoned " + s.split_zoning.join(" and ") + ".", "");
     if (s.corner) add("review", "Corner Lot", "The lot has two street sides. Confirm with Planning which yard is the street yard.", "");
-    return '<div class="lr-cons">' + tiles.join("") + "</div>";
+    return '<table class="lr-t lr-cons"><thead><tr><th>Constraint</th><th>Finding</th><th>Result</th></tr></thead><tbody>' + tiles.join("") + "</tbody></table>";
   }
   function moreHTML(D) {
     var steps = ["Visit the site to confirm the house outline, sheds and driveway.", "Compare the frontage and depth with the recorded plat at the Register of Deeds.",
@@ -1233,20 +1225,19 @@
       '<div class="lr-north" title="North" aria-hidden="true"><svg viewBox="0 0 20 28"><path d="M10 0 L18 18 L10 13 L2 18 Z" fill="#fff"/><text x="10" y="27.5" text-anchor="middle" font-size="9" font-weight="700" fill="#fff" font-family="Arial">N</text></svg></div></div>' +
       '<div class="lr-legend">' + keyItems.map(function (k) { return "<span>" + swatch(k[2]) + esc(k[1]) + "</span>"; }).join("") + "</div>" +
       '<p class="lr-mapfoot"><span id="lr-parcel-badge" class="lr-mapnote">Checking the outline against Durham\'s parcel layer.</span> ' + (scr ? "Drag the blue house or the dashed line to try other layouts. " : "") + "Measured in NC State Plane feet. Map data: City and County of Durham GIS.</p></section>";
-    var adjust = !scr ? "" : '<section class="lr-card"><div class="lr-card-h"><h2>Adjust Layout</h2><button type="button" class="lr-lnk" data-lr-reset>Reset</button></div>' +
-      '<div class="lr-fld lr-fld-st"><span>Split type</span><div class="lr-seg" role="group" aria-label="Split type">' +
+    var adjust = !scr ? "" : '<section class="lr-card"><div class="lr-card-h"><h2>Proposed Layout</h2><button type="button" class="lr-lnk" data-lr-reset>Reset</button></div><div id="lr-live"></div>' +
+      '<div class="lr-ctl"><div class="lr-fld lr-fld-st lr-wide"><span>Split type</span><div class="lr-seg" role="group" aria-label="Split type">' +
       '<button type="button" data-lr-mode="flag"' + (hasHouse ? "" : ' disabled title="A flag lot needs an existing house in front"') + ">Flag Lot</button>" +
       '<button type="button" data-lr-mode="side">Side by Side</button>' +
       '<button type="button" data-lr-mode="small"' + (RU.smallOk ? "" : ' disabled title="' + esc(RU.smallWhy) + '"') + ">Small Lot</button></div></div>" +
-      "<div data-lr-flag>" +
+      '<div data-lr-flag class="lr-ctl lr-wide">' +
       '<div class="lr-fld"><span>Pole width</span><div class="lr-seg" role="group" aria-label="Pole width"><button type="button" data-pw="' + RU.poleRed + '"' + (RU.reducedOk ? "" : ' disabled title="Allowed only in the Urban Tier, or with RU or RS-M zoning in the Suburban Tier"') + ">" + RU.poleRed + ' ft</button><button type="button" data-pw="' + RU.poleStd + '">' + RU.poleStd + " ft</button></div></div>" +
       '<div class="lr-fld"><span>Pole side</span><div class="lr-seg" role="group" aria-label="Pole side"><button type="button" data-ps="left">West</button><button type="button" data-ps="right">East</button></div></div>' +
       '<div class="lr-fld"><span>Shared driveway</span><div class="lr-seg" role="group" aria-label="Shared driveway"><button type="button" data-sh="1">Yes</button><button type="button" data-sh="0">No</button></div></div>' +
       '<div class="lr-fld lr-fld-r"><span>New lot line, ft from the street</span><input id="lr-in-line" type="number" step="0.5" aria-label="New lot line, feet from the street"><input id="lr-rg-line" type="range" step="0.5" aria-label="New lot line position"></div></div>' +
-      '<div data-lr-side hidden><div class="lr-fld lr-fld-r"><span>New lot line, ft from the ' + (D.east_is_plus_x ? "west" : "east") + ' line</span><input id="lr-in-split" type="number" step="0.5" aria-label="New lot line position in feet"><input id="lr-rg-split" type="range" step="0.5" aria-label="New lot line position"></div></div>' +
+      '<div data-lr-side class="lr-wide" hidden><div class="lr-fld lr-fld-r"><span>New lot line, ft from the ' + (D.east_is_plus_x ? "west" : "east") + ' line</span><input id="lr-in-split" type="number" step="0.5" aria-label="New lot line position in feet"><input id="lr-rg-split" type="range" step="0.5" aria-label="New lot line position"></div></div>' +
       '<div class="lr-fld lr-fld-3"><span>New house, ft</span><label>Width<input id="lr-in-w" type="number" min="10" max="80" step="1"></label><label>Depth<input id="lr-in-d" type="number" min="10" max="80" step="1"></label><label>Turn<input id="lr-in-rot" type="number" min="-180" max="180" step="1"></label></div>' +
-      '<div id="lr-capbox" hidden><div class="lr-fld lr-fld-3"><span>House size limits</span><label>Heated sf<input id="lr-in-heated" type="number" min="300" step="10"></label><label>Stories<input id="lr-in-stories" type="number" min="1" step="1"></label><label>Height, ft<input id="lr-in-height" type="number" min="10" step="1"></label></div><p id="lr-cap-msg" hidden></p></div></section>';
-    var live = !scr ? "" : '<section class="lr-card"><div class="lr-card-h"><h2>Proposed Layout</h2></div><div id="lr-live"></div></section>';
+      '<div id="lr-capbox" hidden><div class="lr-fld lr-fld-3"><span>House size limits</span><label>Heated sf<input id="lr-in-heated" type="number" min="300" step="10"></label><label>Stories<input id="lr-in-stories" type="number" min="1" step="1"></label><label>Height, ft<input id="lr-in-height" type="number" min="10" step="1"></label></div></div><p id="lr-cap-msg" class="lr-wide" hidden></p></div></section>';
     var paths = !D.isRes ? "" : '<section class="lr-card"><div class="lr-card-h"><h2>Subdivision Paths</h2></div>' + pathsHTML(D) + "</section>";
     var req = !scr ? "" : '<section class="lr-card" id="lr-requirements"><div class="lr-card-h"><h2>Requirements</h2><div class="lr-req-bar"><span id="lr-req-state" class="lr-k"></span><span id="lr-req-count"></span></div></div>' +
       '<div class="lr-tscroll"><table id="lr-req" class="lr-t lr-req"><thead><tr><th>Requirement</th><th>Required</th><th>This Layout</th><th>Result</th></tr></thead><tbody></tbody></table></div>' +
@@ -1256,7 +1247,7 @@
       (notes.length ? '<p class="lr-draft">' + notes.join(" ") + "</p>" : "") +
       '<section class="lr-card lr-summary" id="lr-summary">' + summaryHTML(D, null) + "</section>" +
       mapCard +
-      ((live + paths + adjust) ? '<div class="lr-row3">' + live + paths + adjust + "</div>" : "") +
+      ((paths + adjust) ? '<div class="lr-row2">' + paths + adjust + "</div>" : "") +
       req +
       '<section class="lr-card" id="lr-constraints"><div class="lr-card-h"><h2>Site Constraints</h2></div>' + constraintsHTML(D) + "</section>" +
       '<details class="lr-card lr-more"><summary><h2>Next Steps and Data Notes</h2></summary>' + moreHTML(D) + "</details>" +
