@@ -253,7 +253,7 @@
         var shedsRear = O.filter(function (o) { return o.intersects(env); });
         var shedBlock = !!(fit && shedsRear.length && !fits(env.difference(buf(union(shedsRear), R.side)), R.house_w, R.house_d));
         var m = [[gapMin - (w + R.side), "ft"],
-                 [fw - (w < R.pole_std ? R.front_lot_width_flag : R.min_width), "ft"],
+                 [fw - (w < R.pole_std ? R.front_lot_width_flag : (R.front_lot_width_std != null ? R.front_lot_width_std : R.min_width)), "ft"],   // RS-20: 80 ft (7.1.2B note 2)
                  [frontLot.getArea() - R.min_area, "sf"], [rear.getArea() - R.min_area, "sf"],
                  [rearW - R.min_width, "ft"], [fit ? 99.0 : -99.0, "ft"]];
         var gr = grade(m, P);
