@@ -1,8 +1,10 @@
 /* Lotline subdivision feasibility report (Sourcing › report). Everything is scoped under .lr and uses the site's own
    color tokens, so it follows the light and dark themes. Spacing scale: 4, 8, 12, 16, 24 px (Ash, Dec 3 2026).
    Layout: header, summary strip, full width site plan, three cards, requirements, site constraints, notes. */
-.lr{display:flex;flex-direction:column;gap:16px;font-size:14px;line-height:1.5;color:var(--text);max-width:1400px;margin:0 auto}
+.lr{display:flex;flex-direction:column;gap:16px;font-size:14px;line-height:1.5;color:var(--text)}
+.view:has(.lr){max-width:none}            /* the report uses the whole content area at any screen width */
 .lr *{box-sizing:border-box}
+.lr [hidden]{display:none!important}
 .lr h1,.lr h2,.lr h3{color:var(--ink);font-weight:600;margin:0}
 .lr h1{font-size:22px;line-height:1.25}.lr h2{font-size:16px}.lr h3{font-size:13.5px;margin:0 0 8px}
 
@@ -18,7 +20,7 @@
 /* cards */
 .lr-card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r,12px);padding:16px;min-width:0;margin:0}
 .lr-card-h{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:12px}
-.lr-row3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;align-items:stretch}
+.lr-row2{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:stretch}.lr-row2>:only-child{grid-column:1/-1}
 
 /* summary strip */
 .lr-summary{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1fr);gap:16px;align-items:stretch}
@@ -38,7 +40,7 @@
 .lr-tools{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .lr-layers{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:12px}
 .lr-mapbox{position:relative}
-#lr-map{height:clamp(420px,58vh,640px);border-radius:var(--r-sm,8px);border:1px solid var(--line)}
+#lr-map{height:clamp(440px,62vh,820px);border-radius:var(--r-sm,8px);border:1px solid var(--line)}
 .lr-north{position:absolute;right:12px;bottom:36px;z-index:3;width:40px;height:40px;border-radius:50%;background:rgba(17,17,17,.78);display:grid;place-items:center;pointer-events:none}
 .lr-north svg{width:18px;height:26px}
 .lr-legend{display:flex;flex-wrap:wrap;gap:8px 16px;margin-top:12px;font-size:12.5px}
@@ -106,7 +108,7 @@ dl.lr-kv dt{color:var(--muted)}dl.lr-kv dd{margin:0;font-weight:600;color:var(--
 .lr-paths-res td{background:var(--panel-2)}.lr-paths-res .lr-k{display:block;margin-top:4px}
 .lr-card>p.lr-k{margin:8px 0 0}
 .lr-tscroll{overflow-x:auto}
-.lr-req td:nth-child(2){width:27%}.lr-req td:nth-child(3){width:27%}.lr-req td:nth-child(4){width:1%}
+.lr-req{table-layout:fixed}.lr-req th:nth-child(1){width:36%}.lr-req th:nth-child(2),.lr-req th:nth-child(3){width:25%}.lr-req th:nth-child(4){width:132px}
 .lr-req tr.fail td{background:var(--red-bg)}
 .lr-req-name b{color:var(--ink);font-weight:600}
 .lr-why{display:block;color:var(--red);font-size:12.5px;font-weight:600;margin-top:4px}
@@ -116,13 +118,22 @@ dl.lr-kv dt{color:var(--muted)}dl.lr-kv dd{margin:0;font-weight:600;color:var(--
 .lr-t details p{font-size:12px;color:var(--muted);background:var(--panel-2);border-radius:6px;padding:8px;margin:4px 0 0}
 .lr-k{color:var(--muted);font-size:12px}
 
+/* compact rows: the name, section and UDO text link share one line when there is room */
+.lr-req-name{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 12px}
+.lr-req-name .lr-sec{display:inline;margin:0}.lr-udo[open],.lr-req-name .lr-why{flex-basis:100%}
+/* the layout controls sit in two columns on wide cards */
+.lr-ctl{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:0 24px;align-items:start}
+.lr-ctl>.lr-wide{grid-column:1/-1}
+.lr-ctl .lr-fld{grid-template-columns:112px minmax(0,1fr)}
+.lr-ctl .lr-fld-r{grid-template-columns:minmax(0,1fr) auto}
+.lr-ctl .lr-fld-3{grid-template-columns:repeat(3,minmax(0,1fr))}.lr-ctl .lr-fld-3>span{grid-column:1/-1}
+@container (max-width:420px){.lr-ctl{grid-template-columns:1fr}}
+@container (max-width:560px){.lr-ctl .lr-fld:not(.lr-fld-3):not(.lr-fld-r){grid-template-columns:1fr;gap:4px}}
+.lr-row2>section{container-type:inline-size}
+
 /* site constraints */
-.lr-cons{display:flex;flex-wrap:wrap;gap:12px}.lr-cons>.lr-con{flex:1 1 240px}
-.lr-con{border:1px solid var(--line);border-radius:var(--r-sm,8px);padding:12px;background:var(--panel-2);display:flex;flex-direction:column;gap:4px}
-.lr-con.review{border-color:var(--amber)}.lr-con.fail{border-color:var(--red)}
-.lr-con-h{display:flex;align-items:center;justify-content:space-between;gap:8px}
-.lr-con-h b{color:var(--ink);font-size:13.5px}
-.lr-con p{margin:0;font-size:12.5px}
+.lr-cons{table-layout:fixed}.lr-cons th:nth-child(1){width:26%}.lr-cons th:nth-child(3){width:132px}
+.lr-cons tr.review td:first-child{box-shadow:inset 3px 0 0 var(--amber)}.lr-cons tr.fail td:first-child{box-shadow:inset 3px 0 0 var(--red)}
 
 /* notes */
 .lr-more>summary{list-style:none;cursor:pointer;display:flex;align-items:center;gap:8px}
@@ -158,19 +169,21 @@ dl.lr-kv dt{color:var(--muted)}dl.lr-kv dd{margin:0;font-weight:600;color:var(--
 .lr-sm-zoom button{width:32px;height:32px;border:0;background:#fff;color:#111;font:600 18px var(--font,sans-serif);cursor:pointer}.lr-sm-zoom button+button{border-top:1px solid #ddd}
 
 /* narrower screens: the three cards become two, then one; nothing leaves empty space */
-@media (max-width:1180px){.lr-row3{grid-template-columns:repeat(2,minmax(0,1fr))}.lr-row3>:last-child:nth-child(odd){grid-column:1/-1}
-  .lr-summary{grid-template-columns:1fr}.lr-more-grid{grid-template-columns:1fr 1fr}.lr-more-grid>:last-child{grid-column:1/-1}}
-@media (max-width:760px){.lr-row3,.lr-more-grid{grid-template-columns:1fr}.lr-row3>:last-child:nth-child(odd){grid-column:auto}
+@media (max-width:1180px){.lr-summary{grid-template-columns:1fr}.lr-more-grid{grid-template-columns:1fr 1fr}.lr-more-grid>:last-child{grid-column:1/-1}}
+@media (max-width:900px){.lr-row2{grid-template-columns:1fr}}
+@media (max-width:760px){.lr-more-grid{grid-template-columns:1fr}
+  .lr-cons thead{display:none}.lr-cons tr{display:grid;grid-template-columns:1fr auto;gap:4px 12px;padding:8px 0;border-bottom:1px solid var(--line)}
+  .lr-cons{table-layout:auto}.lr-cons td{border:0;padding:0;width:auto!important}.lr-cons td:nth-child(2){grid-column:1/-1;grid-row:2}
   .lr-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}#lr-map{height:400px}.lr-card{padding:12px}.lr{gap:12px}
   .lr-req thead{display:none}.lr-req tr{display:grid;grid-template-columns:1fr 1fr;gap:4px 12px;padding:8px 0;border-bottom:1px solid var(--line)}
-  .lr-req td{border:0;padding:0;width:auto!important}.lr-req td:first-child{grid-column:1/-1}.lr-req td:last-child{grid-column:1/-1}
+  .lr-req{table-layout:auto}.lr-req td{border:0;padding:0;width:auto!important}.lr-req td:first-child{grid-column:1/-1}.lr-req td:last-child{grid-column:1/-1}
   .lr-req td:nth-child(2):before{content:"Required";display:block;font-size:11px;color:var(--muted)}
   .lr-req td:nth-child(3):before{content:"This layout";display:block;font-size:11px;color:var(--muted)}
   .lr-req tr.fail{background:var(--red-bg)}.lr-req tr.fail td{background:none}
   .lr-fld-3{grid-template-columns:repeat(3,minmax(0,1fr))}.lr-fld-3>span{grid-column:1/-1}.lr-dd-b{right:auto;left:0}}
 @media print{
   @page{size:letter;margin:12mm}
-  .lr{font-size:11.5px;gap:8px}.lr-acts,.lr-tools,.lr-layers,.lr-sm-zoom,.lr-lnk,.lr-row3>section:last-child{display:none!important}
-  .lr-card{border:0;padding:0;break-inside:avoid}.lr-row3{grid-template-columns:1fr 1fr}#lr-map{height:540px}
+  .lr{font-size:11.5px;gap:8px}.lr-acts,.lr-tools,.lr-layers,.lr-sm-zoom,.lr-lnk,.lr-row2>section:last-child .lr-fld{display:none!important}
+  .lr-card{border:0;padding:0;break-inside:avoid}.lr-row2{grid-template-columns:1fr 1fr}#lr-map{height:540px}
   .lr details>summary{display:none}.lr details>*{display:block}.lr tr{break-inside:avoid}
 }
