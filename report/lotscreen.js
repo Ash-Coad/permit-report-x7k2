@@ -12,6 +12,12 @@
   var MEETS = "meets basic standards, verify", UNCLEAR = "unclear, needs review", FAILS = "does not meet";
   var NOT_ZONED = "zoning not screened yet", OUTSIDE = "outside Durham, not screened", NOT_RES = "not a residential lot";
   var SHED = "shed or accessory building {where}, would need removal";
+  var DISTRICTS = ["RR", "RS-20", "RS-10", "RS-8", "RS-M", "RU-5", "RU-5(2)", "RU-M", "RC"];
+  var NONRES = { CI: "Commercial Infill", CN: "Commercial Neighborhood", OI: "Office and Institutional", CG: "Commercial General",
+                 SRP: "Science Research Park", "SRP-C": "Science Research Park-Center", IL: "Industrial Light", I: "Industrial",
+                 UC: "University and College", "UC-2": "University and College-2", "UC-3": "University and College-3",
+                 CC: "Commercial Center", IP: "Industrial Park", MU: "Mixed Use" };
+  var DESIGN = ["CD-", "CSD-", "DD-"];
 
   // ── Python-compatible helpers ────────────────────────────────────────────────────────────────────────────────────
   function pyRound(x, n) {            // Python round(): ties to even
@@ -278,14 +284,57 @@
 
   function attrsOf(f) { return f.attributes || {}; }
 
+  // ── zoning: same as screen.py resolve_zoning / zoning_reason ─────────────────────────────────────────────────────
+  function zparts(label) {
+    var out = [];
+    String(label == null ? "" : label).toUpperCase().replace(/\r/g, "").replace(/\n/g, "").split(",").forEach(function (p) {
+      p = p.trim(); if (!p) return;
+      var dplan = p.replace(/ /g, "").indexOf("(D)") >= 0;
+      var base = p.split(" (D)").join("").split("(D)").join("").trim();
+      out.push([base.indexOf("PDR") === 0 ? "PDR" : base, dplan]);
+    });
+    return out;
+  }
+  function resolveZoning(raw, zoningFeats, g) {
+    var parts = zparts(raw).filter(function (p) { return p[0] !== "COUNTY"; });
+    var area = {}, order = [], key = function (k) { return k[0] + "|" + k[1]; };
+    (zoningFeats || []).forEach(function (f) {
+      var zg = esriGeom(f.geometry); if (zg === null) return;
+      var a = buf(zg, 0).intersection(g).getArea(), zp = zparts(attrsOf(f).UDO_LABEL);
+      if (a > 1 && zp.length) { var k = key(zp[0]); if (!(k in area)) { area[k] = 0; order.push(zp[0]); } area[k] += a; }
+    });
+    var best = null;
+    order.forEach(function (k) { if (best === null || area[key(k)] > area[key(best)]) best = k; });
+    if (!parts.length) {
+      if (best === null) return ["", false, ""];
+      return [best[0], best[1], "the county record has no zoning; Durham's zoning map shows " + best[0]];
+    }
+    var bases = [];
+    parts.forEach(function (p) { if (bases.indexOf(p[0]) < 0) bases.push(p[0]); });
+    if (bases.length === 1) return [bases[0], parts.some(function (p) { return p[1]; }), ""];
+    if (best !== null && bases.indexOf(best[0]) >= 0) return [best[0], best[1], "split zoning (" + bases.join(", ") + "); " + best[0] + " covers most of the lot"];
+    var res_ = bases.filter(function (b) { return DISTRICTS.indexOf(b) >= 0; }), b0 = res_.length ? res_[0] : bases[0];
+    return [b0, parts.some(function (p) { return p[0] === b0 && p[1]; }), "split zoning (" + bases.join(", ") + "); checked as " + b0 + ", confirm on Durham's zoning map"];
+  }
+  function zoningReason(district) {
+    if (!district) return "no zoning found on the county record or Durham's zoning map; check the address with Durham Planning";
+    if (district === "PDR") return "zoned PDR (Planned Development Residential): it follows its own approved development plan (Sec. 6.11), so it needs its own plan review and is not screened";
+    if (NONRES.hasOwnProperty(district)) return "zoned " + district + " (" + NONRES[district] + "), a nonresidential district; new house lots are not screened there";
+    if (DESIGN.some(function (d) { return district.indexOf(d) === 0; })) return "zoned " + district + ", a design district with its own form standards (Article 16); not screened";
+    return "zoned " + district + " under another town's or older county code, not the Durham UDO; this screen covers the nine Durham residential districts";
+  }
+  function districtWhere(district, tier, inWs) {
+    if (district !== "RR") return "";
+    return String(tier || "").toUpperCase() === "RURAL" ? (inWs ? "rural_ws" : "rural") : "other";
+  }
+
   // Screen one parcel. Same inputs as screen.py screen_parcel (Esri JSON in feet, gis.surroundings() shape, rules params).
   // Returns {res (same fields as Python), sketch (JSTS geometries, feet), detail (the chosen layout, for the report)}.
   function screenParcel(attrs, geometry, surr, P) {
-    var zoning = String(attrs.ZONING || "").toUpperCase().trim();
     var city = String(attrs.CITY || "").toUpperCase();
     var landClass = String(attrs.LAND_CLASS || "").toUpperCase();
     var g = esriGeom(geometry);
-    var res = { pin: attrs.PIN, parcel_address: attrs.LOCATION_ADDR, zoning: zoning, land_class: landClass, tier: null,
+    var res = { pin: attrs.PIN, parcel_address: attrs.LOCATION_ADDR, zoning: String(attrs.ZONING || "").toUpperCase().trim(), land_class: landClass, tier: null,
                 area_sf: null, frontage_ft: null, lot_width_ft: null, depth_ft: null, house_footprint_sf: null, corner: false,
                 side_by_side: null, flag_lot: null, flag_pole_ft: null, split_type: "", label: UNCLEAR, why: [], notes: [],
                 historic_district: false, npo: false, flood: false };
@@ -306,11 +355,16 @@
       return out();
     }
     if (city !== "DURHAM") res.notes.push("parcel split between cities (" + title(city) + ")");
-    if (P.zones.indexOf(zoning) < 0) {
+    var rz = resolveZoning(attrs.ZONING, surr.zoning, g), zoning = rz[0];
+    res.zoning = zoning;
+    if (rz[2]) res.notes.push(rz[2]);
+    var dists = P.districts || {};
+    if (P.zones.indexOf(zoning) < 0 && !dists.hasOwnProperty(zoning)) {
       res.label = NOT_ZONED;
-      res.why.push("zoned " + (zoning || "unknown") + "; only " + P.zones.join(", ") + " are screened for now");
+      res.why.push(zoningReason(zoning));
       return out();
     }
+    if (rz[1]) res.notes.push("rezoned with a development plan (D): its commitments can be stricter than the district minimums, verify");
     if (!(landClass.indexOf("RES/") === 0 || landClass.indexOf("VAC RES") === 0 || landClass.indexOf("VACRES") === 0)) {
       res.label = NOT_RES;
       res.why.push("land class " + (landClass || "blank"));
@@ -320,6 +374,13 @@
     var c = g.getInteriorPoint();
     var tiers = (surr.tiers || []).map(function (f) { return [esriGeom(f.geometry), String(attrsOf(f).TYPE || "").trim().toUpperCase()]; });
     for (var ti = 0; ti < tiers.length; ti++) if (tiers[ti][0] !== null && tiers[ti][0].contains(c)) { res.tier = tiers[ti][1]; break; }
+    if (P.zones.indexOf(zoning) < 0) {               // this district's own numbers (Sec. 7.1.2B; RR: Sec. 6.2.1A)
+      var inWs = (surr.watershed || []).some(function (f) { var x = esriGeom(f.geometry); return x !== null && x.intersects(g); });
+      var dv = dists[zoning], v = dv[districtWhere(zoning, res.tier, inWs)];
+      if (v == null) v = dv[Object.keys(dv).sort()[0]];
+      var P2 = {}; Object.keys(P).forEach(function (k) { P2[k] = P[k]; }); Object.keys(v).forEach(function (k) { P2[k] = v[k]; });
+      P = P2;
+    }
     var lhd = (surr.historic || []).map(function (f) { return esriGeom(f.geometry); });
     var npo = (surr.npo || []).map(function (f) { return esriGeom(f.geometry); });
     var flood = (surr.flood || []).filter(function (f) { var z = attrsOf(f).ZoneCode; return z !== "X" && z !== "0.2 PCT ANNUAL CHANCE FLOOD HAZARD"; })
@@ -429,6 +490,26 @@
   }
 
   // rules.params() from screener_rules.json
+  var DKEYS = [["min_area", "min_lot_area"], ["min_width", "min_lot_width"], ["street_yard", "street_yard"], ["side", "side_yard"], ["rear", "rear_yard"]];
+  function districtsOf(by) {          // same as rules.py _districts
+    var out = {};
+    DISTRICTS.forEach(function (d) {
+      var col = d === "RU-5(2)" ? "RU-5" : d;
+      (d === "RR" ? ["rural_ws", "rural", "other"] : [""]).forEach(function (where) {
+        var vals = {};
+        for (var i = 0; i < DKEYS.length; i++) {
+          var r = by["d:" + col + ":" + DKEYS[i][1] + (where ? ":" + where : "")];
+          if (!r || r.value == null) { vals = null; break; }
+          vals[DKEYS[i][0]] = parseFloat(r.value) * (r.unit === "ac" ? 43560 : 1);
+        }
+        if (!vals) return;
+        var ff = by["d:" + col + ":flag_front_width"];
+        if (ff && ff.value != null) vals.front_lot_width_std = parseFloat(ff.value);
+        (out[d] = out[d] || {})[where] = vals;
+      });
+    });
+    return out;
+  }
   function params(data) {
     var by = {}; data.rules.forEach(function (r) { by[r.id] = r; });
     var v = function (i) { return parseFloat(by[i].value); };
@@ -437,6 +518,7 @@
               front_lot_width_flag: v("flag_remaining_lot_width"), house_w: parseFloat(data.test_house.width_ft),
               house_d: parseFloat(data.test_house.depth_ft), margin_ft: parseFloat(data.close_call_margin.ft),
               margin_sf: parseFloat(data.close_call_margin.sf), zones: (data.zones || []).map(function (z) { return String(z).toUpperCase(); }) };
+    p.districts = districtsOf(by);
     if (data.small_lot_option_enabled) {
       p.small = { min_area: v("small_lot_min_area"), min_width: v("small_lot_min_width"), street_yard: v("small_lot_street_yard"),
                   side: v("small_lot_side_yard"), rear: v("small_lot_rear_yard") };
@@ -445,7 +527,7 @@
   }
 
   window.LotScreen = {
-    screen: screenParcel, params: params, esriGeom: esriGeom, Frame: Frame, frontage: frontage, segs: segs, envelope: envelope, fits: fits, labels: { MEETS: MEETS, UNCLEAR: UNCLEAR, FAILS: FAILS, NOT_ZONED: NOT_ZONED, OUTSIDE: OUTSIDE, NOT_RES: NOT_RES },
+    screen: screenParcel, params: params, resolveZoning: resolveZoning, zoningReason: zoningReason, districtWhere: districtWhere, DISTRICTS: DISTRICTS, esriGeom: esriGeom, Frame: Frame, frontage: frontage, segs: segs, envelope: envelope, fits: fits, labels: { MEETS: MEETS, UNCLEAR: UNCLEAR, FAILS: FAILS, NOT_ZONED: NOT_ZONED, OUTSIDE: OUTSIDE, NOT_RES: NOT_RES },
     geo: { polygon: polygon, box: box, line: line, bounds: bounds, parts: parts, buf: buf, bufMitre: bufMitre, union: union, coordsOf: coordsOf,
            widthAt: widthAt, spanAt: spanAt, centroidXY: centroidXY, GF: GF }
   };
