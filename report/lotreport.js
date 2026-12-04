@@ -40,7 +40,7 @@
   var SETBACK_FT = 10;                       // Sec. 8.5.9C: "at least ten feet from the edge of the riparian buffer"
   var CACHE = {};
   var UI = (function () {                    // the reader's map choices, kept while the page is open
-    var d = { lot: true, split: true, envelope: true, house: true, stream: true, meas: false, base: "street" };
+    var d = { lot: true, split: true, envelope: true, drive: true, house: true, stream: true, meas: false, base: "street" };
     try { var s = JSON.parse(sessionStorage.getItem("lr_ui") || "null"); if (s) Object.keys(d).forEach(function (k) { if (k in s) d[k] = s[k]; }); } catch (e) { /* private mode */ }
     return d;
   })();
@@ -246,9 +246,11 @@
   }
 
   function build(Graw, rulesData) {
-    var by = byId(rulesData), feat = Graw.parcel[0], attrs = feat.attributes || {}, L_ = LS.labels;
-    var zoning = String(attrs.ZONING || "").trim().toUpperCase(), isRes = DISTRICTS.indexOf(zoning) >= 0;
+    var by = byId(rulesData), feat = Graw.parcel[0], L_ = LS.labels;
     var g0 = LS.esriGeom(feat.geometry);
+    // zoning: the county record, or Durham's zoning map when the record is blank or split (same as the Sourcing screen)
+    var rz = LS.resolveZoning((feat.attributes || {}).ZONING, Graw.zoning, g0), zoning = rz[0], isRes = DISTRICTS.indexOf(zoning) >= 0;
+    var attrs = clone(feat.attributes || {}); attrs.ZONING = zoning + (rz[1] ? "(D)" : "");
     var wsF = (Graw.watershed || []).filter(function (f) { var q = esri(f); return q && q.intersects(g0); })[0];
     var wsCode = wsF ? String(wsF.attributes.WATERSHED || "").trim() : "", wsName = wsF ? String(wsF.attributes.NAME || "").trim() : "";
     var V = null, sc, tier;
@@ -262,10 +264,10 @@
     } else {
       sc = LS.screen(attrs, feat.geometry, Graw.surr, LS.params(rulesData)); sc.P = LS.params(rulesData);
       tier = String(sc.res.tier || "").toUpperCase();
-      if (sc.res.label === L_.NOT_ZONED) sc.res.why = [zoning === "PDR" ? "PDR lots follow their approved development plan (Sec. 6.11), so there are no standard minimums to screen against"
-        : "zoned " + (zoning || "with no district") + "; this page screens the nine residential districts in Sec. 4.1.1"];
+      if (sc.res.label === L_.NOT_ZONED) sc.res.why = [LS.zoningReason(zoning)];
     }
     var res = sc.res, sk = sc.sketch, det = sc.detail;
+    if (rz[2]) res.notes.unshift(rz[2]);
     var screened = isRes && [L_.MEETS, L_.UNCLEAR, L_.FAILS].indexOf(res.label) >= 0;
     // the Small Lot Option, run as its own path (Sec. 7.1.2C)
     var smallOk = isRes && (SMALL_ANY_TIER.indexOf(zoning) >= 0 || (tier === "URBAN" && zoning !== "RS-20"));
@@ -320,7 +322,7 @@
     var Rs = V ? { min_area: V.area, min_width: V.width, street_yard: V.street, side: V.side, rear: V.rear } : null;
     var Rsm = { min_area: VS.area, min_width: VS.width, street_yard: VS.street, side: VS.side, rear: VS.rear };
     var prop = { mode: "none", poleW: reducedOk ? Pstd.pole_reduced : Pstd.pole_std, poleSide: "right", lineY: 0, shared: false, split: (LB[0] + LB[2]) / 2,
-                 house: { cx: (LB[0] + LB[2]) / 2, cy: LB[3] * 0.75, w: hw, d: hd, rot: 0 }, heated: 1200, stories: 2, height: 26 };
+                 house: { cx: (LB[0] + LB[2]) / 2, cy: LB[3] * 0.75, w: hw, d: hd, rot: 0 }, heated: 1200, stories: 2, height: 26, parking: 2, removeEx: false };
     var best = det.best;
     var clearOf = function (env) {
       if (!env || env.isEmpty()) return env;
@@ -382,6 +384,14 @@
       return { type: "Feature", properties: { PIN: (f.attributes || {}).PIN }, geometry: { type: "Polygon", coordinates: f.geometry.rings } }; }) };
     var q = {}; rulesData.rules.forEach(function (r) { q[r.id] = { q: dq(r.quote), s: r.section }; });
     var capR = by.reduced_pole_house_cap || {};
+    // driveways and parking (Sec. 10.2, 10.3, 10.4) and the infill limits (Sec. 6.8), all read from the rules file
+    var tierU = String(tier || "").toUpperCase(), rv = function (k, d0) { return by[k] && by[k].value != null ? +by[k].value : d0; };
+    var infill = isRes && lotSf < 4 * 43560 && (tierU === "URBAN" || (tierU === "SUBURBAN" && zoning.indexOf("RU") === 0));
+    var compact = /COMPACT|DOWNTOWN/.test(tierU);
+    var maxSp = compact ? rv("parking_max_compact", 2) : (function () { var x = rv("parking_rate", 2) * rv("parking_max_tiers", 175) / 100, fr0 = x - Math.floor(x); return fr0 >= rv("parking_fraction", 0.5) ? Math.ceil(x) : Math.floor(x); })();
+    var park = { w: (by.parking_space_size || {}).width_ft || 8.5, l: rv("parking_space_size", 18), max: maxSp, rate: rv("parking_rate", 2), pct: rv("parking_max_tiers", 175),
+                 drive: 10, walk: 4, driveMax: infill ? rv("infill_vua_width", 12) : rv("driveway_max_width", 30), infill: infill, compact: compact,
+                 wideMax: rv("infill_vua_width", 12) * 2, extraSf: rv("infill_vua_extra", 400) };
     var stdApproved = V ? ["area", "width", "street", "side", "rear"].every(function (k) { return V.src[k] && V.src[k].approved === true; }) : true;
     // the two paths side by side (Sec. 7.1.2B and Sec. 7.1.2C)
     var smallLots = null;
@@ -403,7 +413,8 @@
       rules: { district: zoning, tier: tier, reducedOk: reducedOk, std: V, small: VS, smallOk: smallOk, smallWhy: smallWhy,
                poleStd: Pstd.pole_std, poleRed: Pstd.pole_reduced, frontFlag: Pstd.front_lot_width_flag, cap: capR.value || 1200, capStories: 2, capHeight: 32,
                draft: !stdApproved || ["flag_pole_standard", "flag_pole_reduced", "flag_remaining_lot_width"].some(function (k) { return !by[k] || by[k].approved !== true; }),
-               amended: (by.min_lot_area || {}).last_amended || "" },
+               amended: (by.min_lot_area || {}).last_amended || "", park: park, infill: infill,
+               margin: { ft: +((rulesData.close_call_margin || {}).ft || 2), sf: +((rulesData.close_call_margin || {}).sf || 250) } },
       paths: { std: { kind: best ? best.kind : "", pole: best && best.kind === "flag lot" ? best.cand.pole_ft : null, grade: best ? best.cand.grade : null },
                small: small0 ? { grade: small0.grade, lots: smallLots } : null, clusterOk: lotSf >= 2 * 43560 },
       quotes: q, screen: res, corner: res.corner,
@@ -627,11 +638,13 @@
 
   // ── map styling: black and one strong blue for the main lines, a deep teal for water, red only for violations ────
   var INK = "#111111", BLUE = "#1d4ed8", WATER = "#0e7490", RED = "#b91c1c";
-  var GROUPS = [   // the five layer toggles; each shows its line style exactly as drawn on the map
+  var PAVE = "#6b7280", YARD = "#4d7c0f";
+  var GROUPS = [   // the layer toggles; each shows its line style exactly as drawn on the map
     { id: "lot", name: "Lot Lines", layers: ["lot", "parcels"], sw: '<path d="M2 8H30" stroke="' + INK + '" stroke-width="3"/>' },
-    { id: "split", name: "Proposed Split", layers: ["newline", "newline-hit", "split", "split-hit", "pole", "newhouse", "handle"], sw: '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="3" stroke-dasharray="7 4"/>' },
-    { id: "envelope", name: "Buildable Area", layers: ["envelope"], sw: '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="1.6" stroke-dasharray="2 3"/>' },
-    { id: "house", name: "Existing Buildings", layers: ["exist", "sheds", "bldgs"], sw: '<rect x="6" y="3" width="20" height="10" fill="' + INK + '" fill-opacity=".12" stroke="' + INK + '" stroke-width="2"/>' },
+    { id: "split", name: "Proposed Split", layers: ["newline", "newline-hit", "split", "split-hit", "pole", "newhouse", "house2", "handle"], sw: '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="3" stroke-dasharray="7 4"/>' },
+    { id: "envelope", name: "Setbacks and Yards", layers: ["envelope", "yards"], sw: '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="1.6" stroke-dasharray="5 3"/>' },
+    { id: "drive", name: "Driveways and Parking", layers: ["drive", "spaces", "walk"], sw: '<rect x="4" y="3" width="24" height="10" fill="' + PAVE + '" fill-opacity=".45" stroke="' + INK + '" stroke-width="1"/>' },
+    { id: "house", name: "Existing Buildings", layers: ["exist", "gone", "sheds", "bldgs"], sw: '<rect x="6" y="3" width="20" height="10" fill="' + INK + '" fill-opacity=".12" stroke="' + INK + '" stroke-width="2"/>' },
     { id: "stream", name: "Stream and Buffer", layers: ["streams", "water", "buffers", "setback"], sw: '<path d="M2 8H30" stroke="' + WATER + '" stroke-width="3"/>' }
   ];
   var KEY = [   // every line style on the map, with its meaning
@@ -640,7 +653,11 @@
     ["split", "New lot line (drag to move)", '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="3" stroke-dasharray="7 4"/>'],
     ["pole", "Flag pole (driveway strip)", '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="1.6" stroke-dasharray="4 3"/>'],
     ["split", "New house (drag; the dot rotates it)", '<rect x="6" y="3" width="20" height="10" fill="' + BLUE + '" fill-opacity=".15" stroke="' + BLUE + '" stroke-width="2.5"/>'],
-    ["envelope", "Buildable area for the new house", '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="1.6" stroke-dasharray="2 3"/>'],
+    ["envelope", "Setback line (each lot's buildable area)", '<path d="M2 8H30" stroke="' + BLUE + '" stroke-width="1.6" stroke-dasharray="5 3"/>'],
+    ["envelope", "Required yard", '<rect x="4" y="3" width="24" height="10" fill="' + YARD + '" fill-opacity=".14"/>'],
+    ["drive", "Driveway (10 ft) and front walk (4 ft)", '<rect x="4" y="3" width="24" height="10" fill="' + PAVE + '" fill-opacity=".45"/>'],
+    ["drive", "Parking space, 8 ft 6 in by 18 ft", '<rect x="6" y="2" width="20" height="12" fill="none" stroke="' + INK + '" stroke-width="1.5"/>'],
+    ["house", "Existing house to be removed", '<rect x="6" y="3" width="20" height="10" fill="none" stroke="' + INK + '" stroke-width="1.5" stroke-dasharray="2 2"/>'],
     ["house", "Existing house (county outline)", '<rect x="6" y="3" width="20" height="10" fill="' + INK + '" fill-opacity=".12" stroke="' + INK + '" stroke-width="2"/>'],
     ["shed", "Shed or accessory building", '<rect x="6" y="3" width="20" height="10" fill="none" stroke="' + INK + '" stroke-width="1.5" stroke-dasharray="4 2"/>'],
     ["stream", "Stream (mapped line)", '<path d="M2 8H30" stroke="' + WATER + '" stroke-width="3"/>'],
@@ -677,6 +694,10 @@
     var EXIST = D.house, SHEDS = D.sheds;
     var SETG = D.setback.length ? G.union(D.setback.map(function (r) { return G.polygon(r); })) : null;
     var S = keep.S || (keep.S = clone(D.proposed));
+    if (S.parking == null) S.parking = 2;
+    S.removeEx = !!S.removeEx && !!EXIST;
+    var PK = RU.park;
+    var EXc = function () { return S.removeEx ? null : EXIST; };          // the existing house, unless this layout removes it
     var std = RU.std, sm = RU.small;
     var R = function () { return S.mode === "small" ? sm : std; };
     var reduced = function () { return S.poleW < RU.poleStd; };
@@ -708,8 +729,9 @@
 
     // ── the calculation: every number on the page comes from here ───────────────────────────────────────────────
     function calc() {
+      if (S.mode === "flag") S.removeEx = false;
       var C = { mode: S.mode, rows: [], issues: [], notes: [], fire: [], geo: {} };
-      var ex = EXIST, nh = rect(S.house); C.geo.newHouse = nh;
+      var ex = EXc(), nh = rect(S.house); C.geo.newHouse = nh;
       C.lotArea = area(LOT);
       if (S.mode === "flag") {
         var y1 = S.lineY, P = pole(S.poleW, S.poleSide, y1);
@@ -764,12 +786,131 @@
         C.shedsHouse = SHEDS.some(function (q) { return polyDist(q, nh) === 0; });
         C.shedsLine = SHEDS.some(function (q) { var b = bounds(q); return b[0] < s && b[2] > s; });
         C.geo.lotA = exLot; C.geo.lotB = newLot; C.geo.split = [[s, LB[1] - 2], [s, LB[3] + 2]];
+        if (!ex && EXIST && S.removeEx) {                // the existing house comes down: a second new house on the first lot
+          var h2 = placeOn(exLot, R(), S.house.w, S.house.d); C.geo.house2 = rect(h2);
+          var ca = classify(exLot);
+          C.inA = C.geo.house2.every(function (p) { return inside(p, exLot); }) && edgesDist(edges(C.geo.house2), edges(exLot)) > 0;
+          C.aStreet = C.inA ? edgesDist(edges(C.geo.house2), ca.street) : 0; C.aSide = C.inA ? edgesDist(edges(C.geo.house2), ca.side) : 0; C.aRear = C.inA ? edgesDist(edges(C.geo.house2), ca.rear) : 0;
+          C.exToSplit = Infinity; C.crosses = false;
+        }
         C.geo.envelope = envelopeOf(newLot, false);
         C.exToNewLines = C.exToSplit;
         C.impHouse = S.house.w * S.house.d / C.lotB * 100; C.impMax = C.impHouse;
       }
-      if (S.mode !== "none") rows(C);
+      if (S.mode !== "none") {
+        var lotsR = S.mode === "flag" ? [[C.geo.front[0], false], [C.geo.rear, true]] : [[C.geo.lotA, false], [C.geo.lotB, false]];
+        C.geo.envelope = []; C.geo.yards = [];
+        lotsR.forEach(function (lr) {
+          if (!lr[0] || lr[0].length < 3) return;
+          var env = envelopeOf(lr[0], lr[1]); C.geo.envelope = C.geo.envelope.concat(env);
+          var yg = G.polygon(lr[0]).buffer(0); env.forEach(function (r) { yg = yg.difference(G.polygon(r).buffer(0)); });
+          C.geo.yards = C.geo.yards.concat(holed(yg));
+        });
+        C.site = sitework(C); rows(C);
+      }
       return C;
+    }
+
+    // ── driveways, parking, walks (feet, frame coordinates; street along the bottom) ──────────────────────────────
+    var PLACED = {};
+    function placeOn(lotRing, Rn, w, d) {      // a house in a lot's buildable area, front set back far enough to park in front
+      var key = JSON.stringify([lotRing.map(function (p) { return [Math.round(p[0] * 10), Math.round(p[1] * 10)]; }), Rn.street, Rn.side, Rn.rear, w, d, S.parking]);
+      if (PLACED[key]) return clone(PLACED[key]);
+      var lg = G.polygon(lotRing).buffer(0), env = LS.envelope(lg, { street_yard: Rn.street, side: Rn.side, rear: Rn.rear }, null);
+      if (env && SETG) env = env.difference(SETG);
+      var out = null;
+      if (env && !env.isEmpty()) {
+        var b = G.bounds(env), cx = (b[0] + b[2]) / 2, sy = bounds(lotRing)[1], want = sy + Math.max(Rn.street, PK.l * S.parking) + d / 2 + 0.5;
+        var tries = [];
+        for (var dy = 0; dy <= b[3] - b[1]; dy += 2) for (var dx = 0; dx <= (b[2] - b[0]) / 2 + 2; dx += 2) {
+          [[cx + dx, want + dy], [cx - dx, want + dy], [cx + dx, want - dy], [cx - dx, want - dy]].forEach(function (c) { tries.push([Math.abs(c[1] - want) * 1.5 + Math.abs(c[0] - cx), c[0], c[1]]); });
+        }
+        tries.sort(function (a, b2) { return a[0] - b2[0]; });
+        for (var t = 0; t < tries.length && t < 1500; t++) {
+          var x = tries[t][1], y = tries[t][2];
+          if (env.contains(G.box(x - w / 2, y - d / 2, x + w / 2, y + d / 2))) { out = { cx: Math.round(x * 10) / 10, cy: Math.round(y * 10) / 10, w: w, d: d, rot: 0 }; break; }
+        }
+      }
+      if (!out) { var c0 = G.centroidXY(lg); out = { cx: c0[0], cy: c0[1], w: w, d: d, rot: 0 }; }
+      PLACED[key] = out; return clone(out);
+    }
+    function holed(g) {                       // polygon parts as [outer ring, hole rings...] for drawing
+      if (!g || g.isEmpty()) return [];
+      return G.parts(g).filter(function (p) { return p.getGeometryType() === "Polygon" && p.getArea() > 1; }).map(function (p) {
+        var rr = [p.getExteriorRing()]; for (var i = 0; i < p.getNumInteriorRing(); i++) rr.push(p.getInteriorRingN(i));
+        return rr.map(function (r) { return r.getCoordinates().map(function (c) { return [c.x, c.y]; }); });
+      });
+    }
+    function better(a, b) { for (var j = 0; j < a.length; j++) if (a[j] !== b[j]) return a[j] > b[j]; return false; }
+    function box4(x0, y0, x1, y1) { return [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]; }
+    function gArea(g) { return g && !g.isEmpty() ? g.getArea() : 0; }
+    function streetY(r, x) { var ys = []; edges(r).forEach(function (e) { var a = e[0], b = e[1]; if ((a[0] - x) * (b[0] - x) <= 0 && a[0] !== b[0]) ys.push(a[1] + (x - a[0]) * (b[1] - a[1]) / (b[0] - a[0])); }); return ys.length ? Math.min.apply(null, ys) : LB[1]; }
+    // One house's driveway (10 ft, Lotline's drawing width), tandem parking spaces drawn to Sec. 10.4.2A size, and a 4 ft walk.
+    // Tried in this order, keeping the first that fits every space: under the front of the house, then beside it.
+    function design(h, lotR, blockers, flag) {
+      var lotG = G.polygon(lotR).buffer(0), hb = bounds(h), n = S.parking, W = PK.drive, sw = PK.w, sl = PK.l;
+      var hard = blockers.map(function (r) { return G.polygon(r).buffer(0); }).concat([G.polygon(h).buffer(0)]);
+      var clash = function (g) { return hard.some(function (q) { return gArea(g.intersection(q)) > 0.05; }); };
+      var lotPlus = flag ? lotG.union(flag.strip) : lotG;
+      var best = null;
+      var kinds = flag ? [["under", flag.x0]] : [["under", hb[0]], ["under", hb[2] - W], ["beside", hb[0] - W], ["beside", hb[2]]];
+      if (flag && (flag.x0 + W <= hb[0] || flag.x0 >= hb[2])) kinds = [["beside", flag.x0]];
+      kinds.forEach(function (k) {
+        var x0 = k[1], yEnd = k[0] === "under" ? hb[1] : Math.min(hb[3], hb[1] + sl * Math.max(1, n));
+        var base = flag ? flag.y1 : Math.min(streetY(lotR, x0), streetY(lotR, x0 + W)) - 40;
+        var dg = G.polygon(box4(x0, base, x0 + W, yEnd)).intersection(lotG);
+        if (flag) dg = dg.union(flag.strip);
+        if (gArea(dg) < 1) return;
+        var sp = [], fit = 0, low = flag ? LB[1] : Math.max(streetY(lotR, x0), streetY(lotR, x0 + W));
+        for (var i = 0; i < n; i++) {
+          var y1 = yEnd - sl * i, y0 = y1 - sl, xs = x0 + (W - sw) / 2, r = box4(xs, y0, xs + sw, y1), rg = G.polygon(r);
+          if (y0 < low - 1e-6 || !lotPlus.buffer(0.01).contains(rg) || clash(rg)) break;
+          sp.push(r); fit++;
+        }
+        var ok = !clash(dg), pave = gArea(dg);
+        var score = [ok ? 1 : 0, fit, k[0] === "under" ? 1 : 0, -pave];
+        if (!best || better(score, best.score)) best = { score: score, kind: k[0], x0: x0, yEnd: yEnd, drive: dg, spaces: sp, fit: fit, ok: ok, pave: pave };
+      });
+      if (!best) return { drive: [], spaces: [], walk: [], fit: 0, ok: false, pave: 0, sideGap: 0, why: "No room for a driveway" };
+      // the walk: from a door in the open part of the house front, straight to the street, else over to the driveway
+      var dX0 = best.x0, dX1 = best.x0 + W, cover = best.kind === "under" ? [Math.max(hb[0], dX0), Math.min(hb[2], dX1)] : null;
+      var gaps = cover ? [[hb[0], cover[0]], [cover[1], hb[2]]] : [[hb[0], hb[2]]];
+      gaps.sort(function (a, b) { return (b[1] - b[0]) - (a[1] - a[0]); });
+      var door = (gaps[0][0] + gaps[0][1]) / 2, ww = PK.walk, walk = null;
+      var pav = best.drive.union(G.union(best.spaces.map(function (r) { return G.polygon(r); }).concat([G.polygon(box4(0, 0, 0.01, 0.01))])));
+      if (!flag) {
+        var wg = G.polygon(box4(door - ww / 2, Math.min(streetY(lotR, door - ww / 2), streetY(lotR, door + ww / 2)) - 40, door + ww / 2, hb[1])).intersection(lotG);
+        if (gaps[0][1] - gaps[0][0] >= ww + 1 && !clash(wg) && gArea(wg.intersection(pav)) < 0.05) walk = wg;
+      }
+      if (!walk) {                                        // a short connector along the front of the house to the driveway
+        var toX = door < dX0 ? dX0 : dX1, xa = Math.min(door - ww / 2, toX), xb = Math.max(door + ww / 2, toX);
+        var cg = G.polygon(box4(xa, hb[1] - ww, xb, hb[1])).intersection(flag ? lotPlus : lotG);
+        if (gArea(cg) > 1) walk = cg.difference(pav);
+      }
+      var lotSides = classify(lotR).side, dr = ringOf(best.drive);
+      return { drive: ringsOf(best.drive), spaces: best.spaces, walk: walk ? ringsOf(walk) : [], fit: best.fit, ok: best.ok, kind: best.kind,
+               pave: best.pave + (walk ? gArea(walk) : 0), width: W, door: door,
+               sideGap: dr && lotSides.length && !flag ? edgesDist(edges(dr), lotSides) : null,
+               inBuffer: D.buffers.some(function (r) { return gArea(best.drive.intersection(G.polygon(r).buffer(0))) > 1; }) };
+    }
+    function sitework(C) {
+      var ex = EXc(), out = { homes: [], pave: 0 };
+      var blockers = ex ? [ex] : [];          // houses only: a shed in the way gets the "would need to be removed" note instead
+      if (C.mode === "flag") {
+        var off = Math.max(0, (S.poleW - PK.drive) / 2), inner = pole(off + PK.drive, S.poleSide, S.lineY).ring, outer0 = pole(off, S.poleSide, S.lineY).ring;
+        var strip = G.polygon(inner).buffer(0); if (off > 0.01) strip = strip.difference(G.polygon(outer0).buffer(0));
+        strip = strip.intersection(G.polygon(LOT).buffer(0));
+        var sb = G.bounds(strip.intersection(G.polygon(box4(LB[0] - 5, S.lineY - 2, LB[2] + 5, S.lineY)))), x0 = sb[0];
+        out.homes.push(design(C.geo.newHouse, C.geo.rear, blockers, { strip: strip, x0: x0, y1: S.lineY }));
+      } else {
+        var hs = [[C.geo.newHouse, C.geo.lotB]];
+        if (C.geo.house2) hs.unshift([C.geo.house2, C.geo.lotA]);
+        hs.forEach(function (p, i) { out.homes.push(design(p[0], p[1], blockers.concat(hs.filter(function (q, j) { return j !== i; }).map(function (q) { return q[0]; })), null)); });
+      }
+      out.homes.forEach(function (hm) { out.pave += hm.pave; });
+      out.fit = Math.min.apply(null, out.homes.map(function (hm) { return hm.fit; }));
+      out.ok = out.homes.every(function (hm) { return hm.ok; });
+      return out;
     }
     function row(C, id, req, sec, need, have, status, why, quote) {
       C.rows.push({ id: id, req: req, sec: sec, need: need, have: have, status: status, why: why || "", quote: quote || "" });
@@ -806,18 +947,23 @@
         }
         row(C, "drv", "Shared driveway agreement", (Q.shared_driveway || {}).s || "Sec. 6.12.5D", "Recorded agreement if the driveway is shared", S.shared ? "Shared; the front lot's driveway must be new or relocated" : "Not shared; the front house parks outside the pole", "cond", "", q("shared_driveway"));
       } else {
-        var sml = S.mode === "small", nA = EXIST ? "lot with the existing house" : "first lot", nB = EXIST ? "new lot" : "second lot", NA = cap1(nA), NB = cap1(nB);
+        var sml = S.mode === "small", nA = EXc() ? "lot with the existing house" : "first lot", nB = EXc() ? "new lot" : "second lot", NA = cap1(nA), NB = cap1(nB);
         var srcS = function (k) { return sml ? q("small_lot_" + { area: "min_area", width: "min_width", street: "street_yard", side: "side_yard", rear: "rear_yard" }[k]) : tbl(std.src[k]); };
         var secS = function (k) { return sml ? "Sec. 7.1.2C.2" : secOf(std.src[k]); };
         row(C, "la", "Lot area, " + nA, secS("area"), sf(Rn.area) + " minimum", sf(C.lotA), ok(ge(C.lotA, Rn.area)), NA + " is " + sf(C.lotA) + "; " + sf(Rn.area) + " required", srcS("area"));
         row(C, "lb", "Lot area, " + nB, secS("area"), sf(Rn.area) + " minimum", sf(C.lotB), ok(ge(C.lotB, Rn.area)), NB + " is " + sf(C.lotB) + "; " + sf(Rn.area) + " required", srcS("area"));
         row(C, "wa", "Lot width, " + nA, secS("width"), ft(Rn.width) + " minimum", f1(C.widthA) + " ft", ok(ge(C.widthA, Rn.width)), NA + " is " + f1(C.widthA) + " ft wide; " + ft(Rn.width) + " required", srcS("width"));
         row(C, "wb", "Lot width, " + nB, secS("width"), ft(Rn.width) + " minimum", f1(C.widthB) + " ft", ok(ge(C.widthB, Rn.width)), NB + " is " + f1(C.widthB) + " ft wide; " + ft(Rn.width) + " required", srcS("width"));
-        if (EXIST) row(C, "xs", "Side yard, existing house to the new line", secS("side"), ft(Rn.side) + " minimum", C.crosses ? "The new line runs through the house" : f1(C.exToSplit) + " ft", ok(!C.crosses && ge(C.exToSplit, Rn.side)), C.crosses ? "The new lot line runs through the existing house" : "Side yard is " + f1(C.exToSplit) + " ft; " + ft(Rn.side) + " required", srcS("side"));
+        if (EXc()) row(C, "xs", "Side yard, existing house to the new line", secS("side"), ft(Rn.side) + " minimum", C.crosses ? "The new line runs through the house" : f1(C.exToSplit) + " ft", ok(!C.crosses && ge(C.exToSplit, Rn.side)), C.crosses ? "The new lot line runs through the existing house" : "Side yard is " + f1(C.exToSplit) + " ft; " + ft(Rn.side) + " required", srcS("side"));
         var yok = C.inNew && ge(C.nStreet, Rn.street) && ge(C.nSide, Rn.side) && ge(C.nRear, Rn.rear);
         row(C, "ns", "Yards, new house (street, side, rear)", secS("street"), Rn.street + ", " + Rn.side + " and " + Rn.rear + " ft minimum", C.inNew ? f1(C.nStreet) + ", " + f1(C.nSide) + " and " + f1(C.nRear) + " ft" : "The new house is outside the " + nB, ok(yok),
           !C.inNew ? "The new house must sit inside the " + nB : (C.nStreet < Rn.street ? "Street yard is " + f1(C.nStreet) + " ft; " + ft(Rn.street) + " required" : C.nSide < Rn.side ? "Side yard is " + f1(C.nSide) + " ft; " + ft(Rn.side) + " required" : "Rear yard is " + f1(C.nRear) + " ft; " + ft(Rn.rear) + " required"),
           sml ? q("small_lot_street_yard") + " " + q("small_lot_side_yard") + " " + q("small_lot_rear_yard") : tbl(std.src.street) + " " + src(std.src.side) + " " + src(std.src.rear));
+        if (C.geo.house2) {
+          var yok2 = C.inA && ge(C.aStreet, Rn.street) && ge(C.aSide, Rn.side) && ge(C.aRear, Rn.rear);
+          row(C, "ns2", "Yards, new house on the " + nA + " (street, side, rear)", secS("street"), Rn.street + ", " + Rn.side + " and " + Rn.rear + " ft minimum", C.inA ? f1(C.aStreet) + ", " + f1(C.aSide) + " and " + f1(C.aRear) + " ft" : "No room on the " + nA, ok(yok2),
+            !C.inA ? "A new house does not fit on the " + nA : "A yard on the " + nA + " is under the minimum", sml ? q("small_lot_street_yard") : tbl(std.src.street));
+        }
         if (Rn.total != null) {
           if (C.exTotal != null) row(C, "st1", "Side yards in total, existing house", secOf(std.src.total), ft(Rn.total) + " minimum", f1(C.exTotal) + " ft", ok(ge(C.exTotal, Rn.total)), "Existing house side yards total " + f1(C.exTotal) + " ft; " + ft(Rn.total) + " required", tbl(std.src.total));
           row(C, "st2", "Side yards in total, new house", secOf(std.src.total), ft(Rn.total) + " minimum", C.inNew ? f1(C.newTotal) + " ft" : "Outside the " + nB, ok(C.inNew && ge(C.newTotal, Rn.total)), "New house side yards total " + f1(C.newTotal) + " ft; " + ft(Rn.total) + " required", tbl(std.src.total));
@@ -828,6 +974,26 @@
           row(C, "smh", "Heated area and height, Small Lot Option", (Q.small_lot_house_cap || {}).s || "Sec. 7.1.2C.3", f0(sm.heated) + " heated sf maximum; 2 stories or 32 ft, whichever is less", f0(S.heated) + " heated sf, " + S.stories + (S.stories === 1 ? " story, " : " stories, ") + S.height + " ft", ok(S.heated <= sm.heated && S.stories <= 2 && S.height <= 32), "The house is larger than the Small Lot Option allows", q("small_lot_house_cap"));
           row(C, "smp", "Small Lot Option noted on the recorded plat", (Q.small_lot_plat || {}).s || "Sec. 7.1.2C.5", "Required", "Added when the plat is recorded", "cond", "", q("small_lot_plat"));
           row(C, "smt", "Trees and a sustainable feature", "Sec. 7.1.2C.4", "One canopy and one understory tree, plus one approved sustainable feature", "Chosen during design", "cond", "", q("small_lot_trees") + " " + q("sustainable_feature").replace(/ [123],/g, ","));
+        }
+      }
+      if (C.site) {                                  // driveways and parking (Sec. 10.2 to 10.4; Sec. 6.8.4 on infill lots)
+        var st = C.site, want = S.parking, homes = st.homes.length === 2 ? "each new house" : "the new house";
+        var pkSec = PK.compact ? ((Q.parking_max_compact || {}).s || "Sec. 10.3.1B.6") : "Sec. 10.3.1A.4 and 10.3.1B.1";
+        var pkNeed = "No minimum; up to " + PK.max + " per home" + (PK.compact ? "" : " (" + PK.pct + "% of " + PK.rate + ")");
+        row(C, "pk", "Parking spaces", pkSec, pkNeed, st.fit >= want ? want + " per home, " + homes : "Only " + st.fit + " of " + want + " fit", want > PK.max || st.fit < want ? "fail" : "pass",
+          want > PK.max ? "Up to " + PK.max + " spaces per home are allowed" : "Only " + st.fit + " of " + want + " parking spaces fit on the lot", (PK.compact ? q("parking_max_compact") : q("parking_rate") + " " + q("parking_max_tiers")) + " " + q("parking_fraction"));
+        if (want > 0) row(C, "pks", "Parking space size", (Q.parking_space_size || {}).s || "Sec. 10.4.2A.1a(1)", "8 ft 6 in by 18 ft minimum", "Drawn 8 ft 6 in by 18 ft", "pass", "", q("parking_space_size"));
+        row(C, "dw", "Driveway width", PK.infill ? (Q.infill_vua_width || {}).s || "Sec. 6.8.4A.2" : (Q.driveway_max_width || {}).s || "Sec. 10.2.3A.2",
+          PK.infill ? PK.driveMax + " ft maximum (infill lot)" : PK.driveMax + " ft maximum in front of the house", "Drawn " + PK.drive + " ft wide", PK.drive <= PK.driveMax ? "pass" : "fail", "The driveway is wider than " + PK.driveMax + " ft",
+          PK.infill ? q("infill_vua_width") + " " + q("infill_vua_extra") : q("driveway_max_width"));
+        row(C, "dp", "Driveway, parking and walk placement", "Lotline drawing check", "On the home's own lot and clear of every building", st.ok ? "Inside the lot and clear of buildings" : "Runs into a building", st.ok ? "pass" : "fail", "The driveway runs into a building", q("driveway_parking"));
+        var gapsS = st.homes.map(function (hm) { return hm.sideGap; }).filter(function (v) { return v != null; });
+        row(C, "da", "Driveway at the street", (Q.driveway_reference || {}).s || "Sec. 10.2.1", "Verify with Durham's Reference Guide for Development (curb cut, corner and side line distances)",
+          "Drawn " + PK.drive + " ft wide" + (gapsS.length ? "; " + f1(Math.min.apply(null, gapsS)) + " ft from the nearest side line" : "; down the flag pole") + (D.corner ? "; corner lot" : ""), "review", "", q("driveway_reference"));
+        if (st.homes.some(function (hm) { return hm.inBuffer; })) row(C, "dbf", "Driveway in the stream buffer", "Sec. 8.5", "Crossings need Durham's approval", "The driveway crosses the buffer", "review", "", q("stream_buffer_measure"));
+        if (PK.infill) {
+          row(C, "isy", "Street yard on an infill lot", (Q.infill_street_yard || {}).s || "Sec. 6.8.2A.2a", "Within the range on the block face, 5 ft minimum", "Drawn at " + R().street + " ft; check the neighbors", "review", "", q("infill_street_yard"));
+          row(C, "itr", "Tree on an infill lot", (Q.infill_tree || {}).s || "Sec. 6.8.2C", "One canopy or understory tree on each lot", "Chosen during design", "cond", "", q("infill_tree"));
         }
       }
       if (SETG && D.site.setback_on_lot > 1) {
@@ -844,9 +1010,10 @@
           imp, "Impervious surface would be " + f1(C.impMax) + "%, over the 70% limit", q("watershed_impervious") + " " + q("watershed_fjb_eb_limits"));
       }
       if (C.newToLines <= 5.0 + 1e-9) C.fire.push("new house " + f1(C.newToLines) + " ft from a lot line");
-      if (EXIST && C.exToNewLines <= 5.0 + 1e-9) C.fire.push("existing house " + f1(Math.max(0, C.exToNewLines)) + " ft from a new lot line");
+      if (EXc() && C.exToNewLines <= 5.0 + 1e-9) C.fire.push("existing house " + f1(Math.max(0, C.exToNewLines)) + " ft from a new lot line");
       if (C.fire.length) row(C, "fire", "Fire separation (building code)", "NC Residential Code R302.1", "Walls within 5 ft of a lot line need a fire rating", cap1(C.fire.join("; ")), "review", "", "");
       if (C.shedsPole) C.notes.push("A shed or accessory building sits in the pole's path and would need to be removed.");
+      if (C.site && C.mode !== "flag" && C.site.homes.some(function (hm) { return hm.drive.some(function (r) { return SHEDS.some(function (q) { return polyDist(q, r) === 0; }); }); })) C.notes.push("A shed or accessory building sits on the new driveway and would need to be removed.");
       if (C.shedsHouse) C.notes.push("A shed or accessory building overlaps the new house and would need to be removed.");
       if (C.shedsLine) C.notes.push("A shed or accessory building sits on the new lot line and would need to be removed.");
     }
@@ -874,8 +1041,13 @@
      ["setback", "setback", "line", { color: WATER, width: 1.4, dash: "2 4" }],
      ["streams", "streams", "line", { color: WATER, width: 3, casing: true }],
      ["bldgs", "bldgs", "line", { color: INK, width: 1, opacity: 0.45 }],
-     ["envelope", "envelope", "fill", { color: BLUE, opacity: 0.05, outline: BLUE, width: 1.6, dash: "2 3" }],
+     ["yards", "yards", "fill", { color: YARD, opacity: 0.12 }],
+     ["envelope", "envelope", "fill", { color: BLUE, opacity: 0.0, outline: BLUE, width: 1.6, dash: "5 3" }],
+     ["drive", "drive", "fill", { color: PAVE, opacity: 0.42, outline: PAVE, width: 1 }],
+     ["walk", "walk", "fill", { color: PAVE, opacity: 0.25, outline: PAVE, width: 0.8 }],
+     ["spaces", "spaces", "line", { color: INK, width: 1.5 }],
      ["exist", "exist", "fill", { color: INK, opacity: 0.12, outline: INK, width: 2 }],
+     ["gone", "gone", "line", { color: INK, width: 1.5, dash: "3 3" }],
      ["sheds", "sheds", "fill", { color: INK, opacity: 0.04, outline: INK, width: 1.5, dash: "5 3" }],
      ["pole", "pole", "fill", { color: BLUE, opacity: 0.06, outline: BLUE, width: 1.6, dash: "4 3" }],
      ["lot", "lot", "line", { color: INK, width: 3, casing: true }],
@@ -883,6 +1055,7 @@
      ["newline", "newline", "line", { color: BLUE, width: 3.5, dash: "10 6", casing: true }], ["newline-hit", "newline", "line", { color: "#000", width: 22, opacity: 0.001 }, true, "line"],
      ["split", "split", "line", { color: BLUE, width: 3.5, dash: "10 6", casing: true }], ["split-hit", "split", "line", { color: "#000", width: 22, opacity: 0.001 }, true, "split"],
      ["newhouse", "newhouse", "fill", { color: "prop", opacity: 0.15, outline: "prop", width: 2.5 }, true, "move"],
+     ["house2", "house2", "fill", { color: "prop", opacity: 0.15, outline: "prop", width: 2.5 }],
      ["dims", "dims", "line", { color: INK, width: 1.4, casing: true }],
      ["handle", "handle", "circle", { color: BLUE, fill: "#fff", radius: 7, width: 3 }, true, "rot"]
     ].forEach(function (a) { map.addLayer({ id: a[0], source: a[1], type: a[2], paint: a[3], visible: true, drag: a[5] }); });
@@ -908,7 +1081,7 @@
     map.setData("buffers", fc(D.buffers.map(function (r) { return poly(r); })));
     map.setData("setback", fc(D.setback.map(function (r) { var c = r.slice(); c.push(r[0]); return line(c); })));
     map.setData("lot", fc([poly(LOT)]));
-    map.setData("exist", fc(EXIST ? [poly(EXIST)] : []));
+    map.setData("exist", fc(EXc() ? [poly(EXc())] : []));
     map.setData("sheds", fc(SHEDS.map(function (r) { return poly(r); })));
     map.setData("bldgs", fc(D.bldgs.map(function (r) { return poly(r); })));
     function applyLayers() {
@@ -922,6 +1095,33 @@
       D.buffers.forEach(function (ring) { ring.forEach(function (p) { var dd = Math.hypot(p[0] - mid[0], p[1] - mid[1]); if (!best || dd < best[0]) best = [dd, p]; }); });
       if (best) map.label(ll(best[1]), D.site.buffer.w + " ft buffer", "water");
     }
+    function topY(r, x) { var ys = []; edges(r).forEach(function (e) { var a = e[0], b = e[1]; if ((a[0] - x) * (b[0] - x) <= 0 && a[0] !== b[0]) ys.push(a[1] + (x - a[0]) * (b[1] - a[1]) / (b[0] - a[0])); }); return ys.length ? Math.max.apply(null, ys) : LB[3]; }
+    function measure(C, dims, bad) {          // dimension lines and labels in feet, all measured on the frame (State Plane feet)
+      var lab = function (p, t, cls) { map.label(ll(p), t, cls || "dim"); };
+      var lots = C.mode === "flag" ? [["Front lot", C.geo.front[0], C.frontArea], ["Rear lot", C.geo.rear, C.rearArea]] :
+        [[cap1(EXc() ? "lot with the existing house" : "first lot"), C.geo.lotA, C.lotA], [cap1(EXc() ? "new lot" : "second lot"), C.geo.lotB, C.lotB]];
+      lots.forEach(function (lt) {
+        if (!lt[1] || lt[1].length < 3) return;
+        var b = bounds(lt[1]), y = b[1] + (b[3] - b[1]) * 0.93, sp = span(lt[1], y), x = sp ? sp[0] + (sp[1] - sp[0]) * 0.3 : (b[0] + b[2]) / 2;
+        lab([x, y], lt[0] + ": " + sf(lt[2]), "lot");
+      });
+      var hs = [[C.geo.newHouse, C.mode === "flag" ? C.geo.rear : C.geo.lotB]];
+      if (C.geo.house2) hs.push([C.geo.house2, C.geo.lotA]);
+      hs.forEach(function (p) {
+        var h = p[0], r = p[1], hb = bounds(h), cx = (hb[0] + hb[2]) / 2, cy = (hb[1] + hb[3]) / 2;
+        lab([cx, cy], f0(hb[2] - hb[0]) + " x " + f0(hb[3] - hb[1]) + " ft", "house");
+        var y0 = streetY(r, cx), y1 = topY(r, cx), sp = span(r, cy), xx = cx + (hb[2] - hb[0]) * 0.25;
+        if (C.mode !== "flag" && y0 < hb[1]) { dims.push(line([[xx, y0], [xx, hb[1]]])); lab([xx, (y0 + hb[1]) / 2], f1(hb[1] - y0) + " ft"); }
+        if (y1 > hb[3]) { dims.push(line([[cx, hb[3]], [cx, y1]])); lab([cx, (hb[3] + y1) / 2], f1(y1 - hb[3]) + " ft"); }
+        if (sp) {
+          if (sp[0] < hb[0]) { dims.push(line([[sp[0], cy], [hb[0], cy]])); lab([(sp[0] + hb[0]) / 2, cy], f1(hb[0] - sp[0]) + " ft"); }
+          if (sp[1] > hb[2]) { dims.push(line([[hb[2], cy], [sp[1], cy]])); lab([(hb[2] + sp[1]) / 2, cy], f1(sp[1] - hb[2]) + " ft"); }
+        }
+      });
+      (C.site ? C.site.homes : []).forEach(function (hm, i) {
+        if (hm.spaces.length && i === 0) { var b = bounds(hm.spaces[0]); lab([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2], "8.5 x 18", "pk"); }
+      });
+    }
     function draw() {
       var C = calc(); keep.C = C;
       map.clearLabels();
@@ -929,6 +1129,14 @@
       var set = function (s, f) { map.setData(s, f); };
       var fails = [], dims = [];
       set("envelope", fc((C.geo.envelope || []).map(function (r) { return poly(r); })));
+      set("yards", fc((C.geo.yards || []).map(function (rr) { return { type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: rr.map(function (r) { return r.map(ll); }) } }; })));
+      var homes = C.site ? C.site.homes : [];
+      set("drive", fc(homes.reduce(function (a, hm) { return a.concat(hm.drive.map(function (r) { return poly(r); })); }, [])));
+      set("walk", fc(homes.reduce(function (a, hm) { return a.concat(hm.walk.map(function (r) { return poly(r); })); }, [])));
+      set("spaces", fc(homes.reduce(function (a, hm) { return a.concat(hm.spaces.map(function (r) { var c = r.slice(); c.push(r[0]); return line(c); })); }, [])));
+      set("exist", fc(EXc() ? [poly(EXIST)] : []));
+      set("gone", fc(EXIST && !EXc() ? [line(EXIST.concat([EXIST[0]]))] : []));
+      set("house2", fc(C.geo.house2 ? [poly(C.geo.house2, { c: C.rows.some(function (r) { return r.id === "ns2" && r.status === "fail"; }) ? RED : BLUE })] : []));
       if (S.mode === "none") {
         ["pole", "split", "newline", "newhouse", "handle"].forEach(function (k) { set(k, fc([])); });
       } else {
@@ -942,7 +1150,7 @@
         if (bad("fa") || bad("fw")) C.geo.front.forEach(function (r) { fails.push(poly(r)); }); if (bad("ra") || bad("rw")) fails.push(poly(C.geo.rear));
         if (bad("sy")) C.geo.pole.forEach(function (r) { fails.push(poly(r)); });
         if (UI.meas) {              // measurements only when asked for (Ash: no text on the plan by default)
-          var exB = bounds(EXIST), mx = (exB[0] + exB[2]) / 2;
+          var exB = bounds(EXc()), mx = (exB[0] + exB[2]) / 2;
           dims.push(line([[mx, exB[3]], [mx, S.lineY]])); map.label(ll([mx, (exB[3] + S.lineY) / 2]), f1(C.rearYard) + " ft", bad("ry") ? "bad" : "");
           var py = Math.min(S.lineY * 0.42, S.lineY - 6), sx = sideX(py, S.poleSide), sg = S.poleSide === "left" ? 1 : -1;
           if (sx != null) { dims.push(line([[sx, py], [sx + sg * pole(S.poleW, S.poleSide, S.lineY).hAt(py), py]])); map.label(ll([sx + sg * S.poleW / 2, py - 5]), S.poleW + " ft", ""); }
@@ -952,9 +1160,10 @@
       } else if (C.mode === "side" || C.mode === "small") {
         set("pole", fc([])); set("newline", fc([])); set("split", fc([line(C.geo.split)]));
         if (bad("la") || bad("wa")) fails.push(poly(C.geo.lotA)); if (bad("lb") || bad("wb")) fails.push(poly(C.geo.lotB));
-        if (UI.meas && EXIST) { var eb = bounds(EXIST), gy2 = (eb[1] + eb[3]) / 2, ex3 = Math.abs(eb[0] - S.split) < Math.abs(eb[2] - S.split) ? eb[0] : eb[2];
+        if (UI.meas && EXc()) { var eb = bounds(EXc()), gy2 = (eb[1] + eb[3]) / 2, ex3 = Math.abs(eb[0] - S.split) < Math.abs(eb[2] - S.split) ? eb[0] : eb[2];
           if (!C.crosses) { dims.push(line([[ex3, gy2], [S.split, gy2]])); map.label(ll([(ex3 + S.split) / 2, gy2 + 4]), f1(C.exToSplit) + " ft", bad("xs") ? "bad" : ""); } }
       }
+      if (UI.meas && S.mode !== "none") measure(C, dims, bad);
       set("fail", fc(fails)); set("dims", fc(UI.meas ? dims : []));
       bufferLabel();
       applyLayers();
@@ -997,6 +1206,8 @@
       $$("[data-pw]").forEach(function (b) { b.setAttribute("aria-pressed", String(+b.dataset.pw === S.poleW)); });
       $$("[data-ps]").forEach(function (b) { b.setAttribute("aria-pressed", String(b.dataset.ps === S.poleSide)); b.textContent = compass(b.dataset.ps); });
       $$("[data-sh]").forEach(function (b) { b.setAttribute("aria-pressed", String((b.dataset.sh === "1") === S.shared)); });
+      $$("[data-pk]").forEach(function (b) { b.setAttribute("aria-pressed", String(+b.dataset.pk === S.parking)); });
+      $$("[data-rx]").forEach(function (b) { b.setAttribute("aria-pressed", String((b.dataset.rx === "1") === !!S.removeEx)); b.disabled = b.dataset.rx === "1" && S.mode === "flag"; b.title = b.disabled ? "A flag lot keeps the existing house on the front lot" : ""; });
       setv("#lr-in-line", S.lineY - LB[1]); setv("#lr-rg-line", S.lineY - LB[1]);
       setv("#lr-in-split", S.split - LB[0]); setv("#lr-rg-split", S.split - LB[0]);
       setv("#lr-in-w", S.house.w); setv("#lr-in-d", S.house.d); setv("#lr-in-rot", S.house.rot);
@@ -1019,6 +1230,8 @@
       $$("[data-pw]").forEach(function (b) { b.addEventListener("click", function () { if (b.disabled) return; S.poleW = +b.dataset.pw; S.heated = capv("heated", S.heated); S.stories = capv("stories", S.stories); S.height = capv("height", S.height); draw(); }); });
       $$("[data-ps]").forEach(function (b) { b.addEventListener("click", function () { S.poleSide = b.dataset.ps; draw(); }); });
       $$("[data-sh]").forEach(function (b) { b.addEventListener("click", function () { S.shared = b.dataset.sh === "1"; draw(); }); });
+      $$("[data-pk]").forEach(function (b) { b.addEventListener("click", function () { S.parking = +b.dataset.pk; sync(); draw(); }); });
+      $$("[data-rx]").forEach(function (b) { b.addEventListener("click", function () { if (b.disabled) return; S.removeEx = b.dataset.rx === "1"; sync(); draw(); }); });
       var lineMin = EXIST ? Math.ceil(bounds(EXIST)[3] - LB[1]) : 20, lineMax = Math.floor(LB[3] - LB[1] - 20);
       ["#lr-in-line", "#lr-rg-line"].forEach(function (s) { var e = $(s); if (!e) return; e.min = lineMin; e.max = lineMax; num(s, function (v) { S.lineY = LB[1] + Math.max(lineMin, Math.min(lineMax, v)); }); });
       ["#lr-in-split", "#lr-rg-split"].forEach(function (s) { var e = $(s); if (!e) return; e.min = 5; e.max = Math.floor(LB[2] - LB[0] - 5); num(s, function (v) { S.split = LB[0] + v; }); });
@@ -1074,12 +1287,285 @@
       if (drag.kind === "split") S.split = Math.round(Math.max(LB[0] + 5, Math.min(LB[2] - 5, drag.s0 + dx)) * 10) / 10;
       draw();
     }
+    // ── layout options: presets and "describe what you want" (plain code; every option is checked by calc()) ──────
+    function trial(st) {                      // calc() for a layout without touching the page
+      var save = clone(S); Object.keys(S).forEach(function (k) { delete S[k]; }); Object.assign(S, clone(save), st);
+      var C2; try { C2 = calc(); } finally { Object.keys(S).forEach(function (k) { delete S[k]; }); Object.assign(S, save); }
+      return C2;
+    }
+    function rulesFor(m) { return m === "small" ? sm : std; }
+    function flagYards() { return { street: std.side, side: std.side, rear: std.side }; }
+    function yardsWith(base, y) { return !y ? base : { street: Math.max(base.street, y.street || 0), side: Math.max(base.side, y.side || 0), rear: Math.max(base.rear, y.rear || 0) }; }
+    function houseFor(st, w, d, y) {          // where the new house goes for a candidate layout
+      if (st.mode === "flag") { var fy = flagYards(), m = y ? Math.max(fy.side, y.street || 0, y.side || 0, y.rear || 0) : fy.side; return placeOn(clip(LOT, "y", st.lineY, true), { street: m, side: m, rear: m }, w, d); }
+      var Lf = clip(LOT, "x", st.split, false), Rt = clip(LOT, "x", st.split, true);
+      var exL = EXIST && !st.removeEx ? EXIST.reduce(function (a, p) { return a + p[0] / EXIST.length; }, 0) < st.split : true;
+      return placeOn(exL ? Rt : Lf, yardsWith(rulesFor(st.mode), y), w, d);
+    }
+    function wishMet(C2, y) {                 // the buyer's own yard wishes (beyond the UDO minimums)
+      if (!y) return true;
+      if (C2.mode === "flag") return C2.newSetback >= Math.max(y.street || 0, y.side || 0, y.rear || 0) - 0.05;
+      var ok1 = C2.nStreet >= (y.street || 0) - 0.05 && C2.nSide >= (y.side || 0) - 0.05 && C2.nRear >= (y.rear || 0) - 0.05;
+      return ok1 && (!C2.geo.house2 || (C2.aStreet >= (y.street || 0) - 0.05 && C2.aSide >= (y.side || 0) - 0.05 && C2.aRear >= (y.rear || 0) - 0.05));
+    }
+    function margins(C2, st) {
+      var Rn = rulesFor(st.mode), m = [];
+      var add = function (t, v, u) { if (v != null && isFinite(v)) m.push({ t: t, v: v, u: u }); };
+      if (C2.mode === "flag") {
+        add("front lot area", C2.frontArea - std.area, "sf"); add("rear lot area", C2.rearArea - std.area, "sf"); add("rear lot width", C2.rearWidth - std.width, "ft");
+        add("front lot width", C2.frontWidth - (st.poleW < RU.poleStd ? RU.frontFlag : (std.flagFront != null ? std.flagFront : std.width)), "ft");
+        add("rear yard of the existing house", C2.rearYard - std.rear, "ft"); add("side yard to the pole", C2.gap - std.side, "ft"); add("new house to a lot line", C2.newSetback - std.side, "ft");
+      } else {
+        add("first lot area", C2.lotA - Rn.area, "sf"); add("second lot area", C2.lotB - Rn.area, "sf"); add("first lot width", C2.widthA - Rn.width, "ft"); add("second lot width", C2.widthB - Rn.width, "ft");
+        if (!st.removeEx && EXIST) add("existing house to the new line", C2.exToSplit - Rn.side, "ft");
+        add("new house street yard", C2.nStreet - Rn.street, "ft"); add("new house side yard", C2.nSide - Rn.side, "ft"); add("new house rear yard", C2.nRear - Rn.rear, "ft");
+        if (C2.geo.house2) { add("first house street yard", C2.aStreet - Rn.street, "ft"); add("first house side yard", C2.aSide - Rn.side, "ft"); add("first house rear yard", C2.aRear - Rn.rear, "ft"); }
+      }
+      return m.filter(function (x) { return x.u === "sf" ? x.v < RU.margin.sf : x.v < RU.margin.ft; });
+    }
+    function metrics(C2, st) {
+      var fp = st.w * st.d * (C2.geo.house2 ? 2 : 1), exFp = EXIST && !st.removeEx ? area(EXIST) : 0, pave = C2.site ? C2.site.pave : 0;
+      if (C2.mode === "flag" && C2.site) pave = C2.site.pave;
+      return { legal: C2.issues.length === 0, fails: C2.issues.length, issues: C2.issues, fp: fp, homes: (C2.geo.house2 ? 2 : 1) + (exFp ? 1 : 0), parking: C2.site ? C2.site.fit : 0,
+               pave: pave, yard: C2.lotArea - fp - exFp - pave, close: margins(C2, st), minLot: C2.mode === "flag" ? Math.min(C2.frontArea, C2.rearArea) : Math.min(C2.lotA, C2.lotB) };
+    }
+    var SIZES = [[24, 30], [28, 36], [32, 40], [20, 40]];
+    function pool(opts) {                      // every candidate layout this lot allows the screen to draw (two lots)
+      var out = [], n = opts.parking;
+      var modes = [];
+      if (EXIST && opts.remove !== true && D.screened) modes.push(["flag", false]);
+      ["side"].concat(RU.smallOk ? ["small"] : []).forEach(function (m) {
+        if (opts.remove !== true) modes.push([m, false]);
+        if (EXIST && opts.remove !== false) modes.push([m, true]);
+      });
+      modes.forEach(function (mr) {
+        var m = mr[0], Rn = rulesFor(m);
+        (opts.sizes || SIZES).forEach(function (wd) {
+          if (m === "small" && wd[0] * wd[1] > sm.footprint) return;
+          if (m !== "small" && wd[0] * wd[1] > 1280) return;
+          if (m === "flag") {
+            var lo = bounds(EXIST)[3] + std.rear, hi = LB[3] - (wd[1] + 2 * std.side);
+            var poles = [RU.poleStd].concat(RU.reducedOk ? [RU.poleRed] : []);
+            for (var y = lo; y <= hi + 0.01; y += 3) poles.forEach(function (pw) { ["left", "right"].forEach(function (sd) {
+              out.push({ mode: "flag", removeEx: false, lineY: Math.round(y * 10) / 10, poleW: pw, poleSide: sd, w: wd[0], d: wd[1], parking: n, shared: false, heated: pw < RU.poleStd ? Math.min(RU.cap, 1200) : 1200 }); }); });
+          } else {
+            var a = LB[0] + Rn.width - 1, b = LB[2] - Rn.width + 1, step = Math.max(1, (b - a) / 30);
+            if (b < a) { a = b = (LB[0] + LB[2]) / 2; }
+            for (var x = a; x <= b + 0.01; x += step) out.push({ mode: m, removeEx: mr[1], split: Math.round(x * 10) / 10, w: wd[0], d: wd[1], parking: n, heated: m === "small" ? Math.min(sm.heated, 1200) : 1200 });
+          }
+        });
+      });
+      return out;
+    }
+    function evaluate(c) {
+      var st = { mode: c.mode, removeEx: c.removeEx, parking: c.parking, heated: c.heated, stories: 2, height: 26 };
+      if (c.mode === "flag") { st.lineY = c.lineY; st.poleW = c.poleW; st.poleSide = c.poleSide; st.shared = false; } else st.split = c.split;
+      st.house = houseFor(st, c.w, c.d, c.yards);
+      var C2 = trial(st); st.w = c.w; st.d = c.d;
+      var m = metrics(C2, st);
+      if (c.yards && !wishMet(C2, c.yards)) {
+        var got = C2.mode === "flag" ? { street: C2.newSetback, side: C2.newSetback, rear: C2.newSetback } :
+          { street: Math.min(C2.nStreet, C2.geo.house2 ? C2.aStreet : 1e9), side: Math.min(C2.nSide, C2.geo.house2 ? C2.aSide : 1e9), rear: Math.min(C2.nRear, C2.geo.house2 ? C2.aRear : 1e9) };
+        var yn = { street: "front yard", side: "side yard", rear: "rear yard" };
+        m.legal = false; m.wish = true; m.fails += 1;
+        m.issues = Object.keys(c.yards).filter(function (k) { return got[k] < c.yards[k] - 0.05; }).map(function (k) {
+          return "the " + yn[k] + " comes out at " + f1(got[k]) + " ft with this house and parking (you asked for " + c.yards[k] + " ft)"; }).concat(m.issues);
+      }
+      return { st: st, C: C2, m: m };
+    }
+    var PRESETS = [
+      { id: "density", name: "Maximum Density", note: "The most legal lots, then the largest houses",
+        score: function (e) { return [e.m.homes, e.m.fp, -e.m.close.length, e.st.removeEx ? 0 : 1]; } },
+      { id: "balanced", name: "Balanced", note: "Even lots, a good house size and yard",
+        score: function (e) { return [e.st.removeEx ? 0 : 1, -e.m.close.length, Math.round(e.m.minLot / 250) + Math.round(e.m.fp / 100) + Math.round(e.m.yard / 1000)]; } },
+      { id: "green", name: "Maximum Green Space", note: "The most yard and the least pavement (one parking space)",
+        score: function (e) { return [Math.round(e.m.yard), -Math.round(e.m.pave)]; }, parking: 1 },
+      { id: "keep", name: "Keep Existing House", note: "A split that keeps the house standing", remove: false,
+        score: function (e) { return [-e.m.close.length, Math.round(e.m.minLot / 250) + Math.round(e.m.fp / 100)]; } }
+    ];
+    function solve(pr, onDone) {               // the best legal layout for a preset, worked out in small steps so the page stays responsive
+      if (pr.id === "keep" && !EXIST) { onDone({ none: "There is no existing house on this lot." }); return; }
+      var list = pr.list || pool({ parking: pr.parking || S.parking || 2, remove: pr.remove }), i = 0, best = null, closest = null;
+      (function step() {
+        var t0 = Date.now();
+        while (i < list.length && Date.now() - t0 < 40) {
+          var e = evaluate(list[i++]);
+          if (e.m.legal) { if (!best || better(pr.score(e), best.sc)) best = { e: e, sc: pr.score(e) }; }
+          else if (!closest || e.m.fails < closest.m.fails) closest = e;
+        }
+        if (i < list.length) { setTimeout(step, 0); return; }
+        onDone(best ? best.e : { none: closest ? closest.m.issues[0] : "No layout could be drawn on this lot.", closest: closest });
+      })();
+    }
+    function apply(st) {
+      Object.keys(S).forEach(function (k) { delete S[k]; }); Object.assign(S, clone(D.proposed), clone(st));
+      delete S.w; delete S.d; sync(); draw();
+    }
+    var OPT = keep.OPT || (keep.OPT = { res: {}, active: null });
+    function optRow(pr, e) {
+      if (!e) return '<tr><th scope="row">' + esc(pr.name) + '</th><td colspan="6" class="lr-k">Working it out…</td></tr>';
+      if (e.none) return '<tr class="fail"><th scope="row">' + esc(pr.name) + '</th><td colspan="6">' + pill("fail", "No legal layout") + " " + esc((pr.id === "keep" ? "With the house kept, the best try still fails: " + e.none.charAt(0).toLowerCase() + e.none.slice(1) : cap1(e.none)).replace(/\.$/, "")) + ".</td></tr>";
+      var m = e.m, st = e.st, kind = { flag: "Flag lot, " + st.poleW + " ft pole", side: "Side by side", small: "Small Lot Option" }[st.mode] + (st.removeEx ? ", house removed" : "");
+      var close = m.close.length ? m.close.map(function (c) { return c.t + " +" + (c.u === "sf" ? sf(c.v) : f1(c.v) + " ft"); }).join(", ") : "None";
+      var same = PRESETS.filter(function (p2) { var r2 = OPT.res[p2.id]; return p2.id !== pr.id && PRESETS.indexOf(p2) < PRESETS.indexOf(pr) && r2 && !r2.none && JSON.stringify(r2.st) === JSON.stringify(st); })[0];
+      if (same) kind += " (same as " + same.name + ")";
+      return '<tr' + (OPT.active === pr.id ? ' class="on"' : "") + '><th scope="row"><button type="button" class="lr-btn sm" data-lr-preset="' + pr.id + '">' + esc(pr.name) + "</button></th><td>" + esc(kind) +
+        "</td><td>2 lots; " + (m.homes === 3 ? "existing house plus 1 new" : m.homes === 2 && !st.removeEx ? "existing house plus 1 new" : m.homes + " new") + ", " + st.w + " x " + st.d + " ft</td><td>" + m.parking + " per home</td><td>" + sf(m.yard) + "</td><td>" + sf(m.pave) + '</td><td class="' + (m.close.length ? "lr-close" : "") + '">' + esc(close) + "</td></tr>";
+    }
+    function optTable() {
+      var tb = $("#lr-cmp tbody"); if (!tb) return;
+      tb.innerHTML = PRESETS.map(function (pr) { return optRow(pr, OPT.res[pr.id]); }).join("");
+      var nt = $("#lr-opt-note"), d0 = OPT.res.density, kp = OPT.res.keep;
+      if (nt) nt.textContent = d0 && !d0.none && d0.st.removeEx && (!kp || kp.none) ? "The summary above screens the lot with the existing house kept. With the house removed, the options here meet every rule screened on this page." : "";
+    }
+    function runPresets() {
+      if (!D.screened || !$("#lr-cmp")) return;
+      optTable();
+      var k = 0;
+      (function next() {
+        if (k >= PRESETS.length) return;
+        var pr = PRESETS[k++];
+        if (OPT.res[pr.id]) { next(); return; }
+        solve(pr, function (e) { OPT.res[pr.id] = e; optTable(); next(); });
+      })();
+    }
+    // "Describe what you want": plain regular expressions, no AI. Each field becomes an editable chip.
+    var WORDN = { one: 1, two: 2, three: 3, four: 4, five: 5, single: 1 };
+    function nOf(t) { return /^\d/.test(t) ? parseFloat(t) : WORDN[t.toLowerCase()]; }
+    function parseWish(txt) {
+      var t = " " + String(txt || "").toLowerCase().replace(/[\u2013\u2014]/g, "-").replace(/(\d)\s*(?:'|feet|foot)/g, "$1 ft") + " ", w = {}, m, N = "(\\d+(?:\\.\\d+)?|one|two|three|four|five|single)";
+      var re = function (src) { return new RegExp(src.replace("N", N)); };
+      if ((m = re("N\\s*(?:new\\s+|separate\\s+|buildable\\s+)?lots?\\b").exec(t)) || (m = /split (?:it )?(?:in|into) (\d+|two|three|four)/.exec(t))) w.lots = nOf(m[1]);
+      if (/\bflag\b/.test(t)) w.mode = "flag"; else if (/small[\s-]*lot/.test(t)) w.mode = "small"; else if (/side[\s-]*by[\s-]*side|side split/.test(t)) w.mode = "side";
+      if (/\b(keep|save|preserve|leave)\b[^.]*\b(house|home)\b|\bexisting (house|home) stays\b/.test(t)) w.keep = "keep";
+      if (/\b(tear|knock|demolish|remove|raze|scrape)\b[^.]*\b(house|home|down)\b|\bteardown\b/.test(t) && !/\bkeep\b/.test(t)) w.keep = "remove";
+      if ((m = /(\d+(?:\.\d+)?)\s*(?:ft\s*)?(?:x|by)\s*(\d+(?:\.\d+)?)\s*(?:ft)?\s*(?:\w+\s+){0,2}(house|home|footprint|building)?/.exec(t))) { w.w = +m[1]; w.d = +m[2]; }
+      if ((m = /(\d[\d,]*)\s*(?:sq\.?\s*ft|sf|square feet|square foot)(?:\s*(heated|footprint))?/.exec(t))) { var v = +m[1].replace(/,/g, ""); if (m[2] === "footprint") w.fp = v; else w.heated = v; }
+      if ((m = re("N\\s*(?:-\\s*)?(?:car|parking|off-street)?\\s*(?:parking\\s+)?(?:spaces?|spots?|cars?|garage)\\b").exec(t))) w.parking = nOf(m[1]);
+      if (/\bno (?:parking|driveway)\b/.test(t)) w.parking = 0;
+      [["rear", "(?:rear|back)"], ["street", "(?:front|street)"], ["side", "side"]].forEach(function (y) {
+        var a = new RegExp(y[1] + "\\s*(?:yard|setback)s?\\s*(?:of|at least|minimum|min|>=|:)?\\s*(?:at least\\s*)?(\\d+(?:\\.\\d+)?)\\s*ft").exec(t) || new RegExp("(\\d+(?:\\.\\d+)?)\\s*ft\\s*" + y[1] + "\\s*(?:yard|setback)").exec(t);
+        if (a) w[y[0]] = +a[1];
+      });
+      if ((m = re("N\\s*(?:-\\s*)?stor(?:y|ies|ey)").exec(t))) w.stories = nOf(m[1]);
+      if ((m = /(\d+)\s*ft\s*(?:wide\s*)?(?:flag\s*)?pole/.exec(t))) { w.pole = +m[1]; w.mode = "flag"; }
+      return w;
+    }
+    var CHIPS = [["lots", "Lots", "number"], ["mode", "Split", ["", "flag", "side", "small"]], ["keep", "Existing house", ["", "keep", "remove"]], ["w", "House width, ft", "number"], ["d", "House depth, ft", "number"],
+                 ["heated", "Heated sf", "number"], ["fp", "Footprint sf", "number"], ["parking", "Parking per home", "number"], ["street", "Front yard, ft", "number"], ["side", "Side yard, ft", "number"],
+                 ["rear", "Rear yard, ft", "number"], ["stories", "Stories", "number"], ["pole", "Pole width, ft", "number"]];
+    var MODEN = { flag: "Flag lot", side: "Side by side", small: "Small Lot Option", keep: "Keep it", remove: "Remove it", "": "Any" };
+    function chipsHTML(w) {
+      var on = CHIPS.filter(function (c) { return w[c[0]] != null && w[c[0]] !== ""; });
+      return on.map(function (c) {
+        var v = w[c[0]], inp = Array.isArray(c[2]) ? '<select data-chip="' + c[0] + '">' + c[2].map(function (o) { return '<option value="' + o + '"' + (o === v ? " selected" : "") + ">" + MODEN[o] + "</option>"; }).join("") + "</select>"
+          : '<input data-chip="' + c[0] + '" type="number" step="1" min="0" value="' + esc(v) + '">';
+        return '<label class="lr-chip">' + esc(c[1]) + inp + '<button type="button" data-chip-x="' + c[0] + '" aria-label="Remove ' + esc(c[1]) + '">\u00d7</button></label>';
+      }).join("");
+    }
+    function describe(w, done) {               // turn the wishes into a layout: clamp to the UDO, search, explain
+      var secOf = function (r) { return r && r.section ? r.section : "Sec. 7.1.2B"; };
+      var msgs = [], bad = [], dist = RU.district || "this district";
+      var mode = w.mode || null, Rn = rulesFor(mode === "small" ? "small" : "side"), src = mode === "small" ? sm.src || {} : std.src || {};
+      var secY = function (k) { return mode === "small" ? "Sec. 7.1.2C.2" : secOf(src[k]); };
+      if (w.lots != null && w.lots !== 2) {
+        if (w.lots > 2) bad.push(w.lots + " lots: this screen draws two-lot splits. " + w.lots + " standard lots need " + sf(w.lots * std.area) + " here (" + sf(std.area) + " each, " + secOf(std.src.area) + "); this lot is " + sf(area(LOT)) + ". Showing the best two-lot layout instead");
+        else bad.push("One lot is the lot as it is today; showing two-lot layouts");
+      }
+      if (mode === "small" && !RU.smallOk) { bad.push("The Small Lot Option is not allowed here: " + RU.smallWhy); mode = null; }
+      if (mode === "flag" && (!EXIST || w.keep === "remove")) { bad.push("A flag lot here keeps the existing house in front (Sec. 6.12.5); " + (EXIST ? "with the house removed, showing side by side lots" : "there is no house") ); mode = null; }
+      var yards = {};
+      [["street", "Front yard"], ["side", "Side yard"], ["rear", "Rear yard"]].forEach(function (y) {
+        if (w[y[0]] == null) return;
+        var useSm = mode === "small" || (!mode && RU.smallOk && sm[y[0]] < std[y[0]]);
+        var min = mode === "flag" ? std.side : useSm ? sm[y[0]] : std[y[0]], sec = mode === "flag" ? "Sec. 6.12.5B" : useSm ? "Sec. 7.1.2C.2" : secOf(std.src[y[0]]);
+        if (w[y[0]] < min) msgs.push(y[1] + " must be " + min + " ft in " + dist + (useSm && mode !== "small" ? " even with the Small Lot Option" : "") + " (" + sec + "); here's the layout with " + min + " ft");
+        else yards[y[0]] = w[y[0]];
+      });
+      var wd = null;
+      if (w.w && w.d) wd = [w.w, w.d];
+      else if (w.fp) { var sd = Math.sqrt(w.fp / 1.25); wd = [Math.round(sd), Math.round(sd * 1.25)]; }
+      else if (w.heated) { var st = w.stories || 2, fp0 = w.heated / st, s2 = Math.sqrt(fp0 / 1.25); wd = [Math.max(16, Math.round(s2)), Math.max(20, Math.round(s2 * 1.25))]; }
+      if (wd && (mode === "small") && wd[0] * wd[1] > sm.footprint) { msgs.push("Footprint must be " + f0(sm.footprint) + " sf or less with the Small Lot Option (Sec. 7.1.2C.3); here's the layout with a " + f0(sm.footprint) + " sf house"); var k2 = Math.sqrt(sm.footprint / (wd[0] * wd[1])); wd = [Math.floor(wd[0] * k2), Math.floor(wd[1] * k2)]; }
+      var heated = w.heated || 1200;
+      if (mode === "small" && heated > sm.heated) { msgs.push("Heated area must be " + f0(sm.heated) + " sf or less with the Small Lot Option (Sec. 7.1.2C.3); here's the layout with " + f0(sm.heated) + " sf"); heated = sm.heated; }
+      if (w.stories && w.stories > 2 && (mode === "small" || w.pole < RU.poleStd)) { msgs.push("Houses are limited to 2 stories here (Sec. 7.1.2C.3 and 6.12.5A.2a); here's the layout with 2"); }
+      var park = w.parking != null ? w.parking : 2;
+      if (park > PK.max) { msgs.push("Parking is limited to " + PK.max + " spaces per home (" + (PK.compact ? "Sec. 10.3.1B.6" : "Sec. 10.3.1B.1, 175% of 2") + "); here's the layout with " + PK.max); park = PK.max; }
+      if (w.pole != null && w.pole < RU.poleRed) { msgs.push("A flag pole must be at least " + RU.poleRed + " ft (Sec. 6.12.5A.2); here's the layout with " + RU.poleRed + " ft"); w = clone(w); w.pole = RU.poleRed; }
+      if (w.pole != null && w.pole < RU.poleStd && !RU.reducedOk) { msgs.push("A flag pole must be " + RU.poleStd + " ft here; " + RU.poleRed + " ft poles are only allowed in the Urban Tier, or RU and RS-M in the Suburban Tier (Sec. 6.12.5A.1 and A.2); here's the layout with " + RU.poleStd + " ft"); w = clone(w); w.pole = RU.poleStd; }
+      var remove = w.keep === "keep" ? false : w.keep === "remove" ? true : undefined;
+      var build = function (o) {
+        return pool({ parking: o.park, remove: o.remove, sizes: o.wd ? [o.wd] : null }).filter(function (c) {
+          return (!o.mode || c.mode === o.mode) && (o.pole == null || c.mode !== "flag" || c.poleW === o.pole);
+        }).map(function (c) { c.yards = Object.keys(o.yards).length ? o.yards : null; if (o.heated) c.heated = Math.min(c.heated === 1200 ? o.heated : c.heated, o.heated); return c; });
+      };
+      var want = { park: park, remove: remove, wd: wd, mode: mode, pole: w.pole, yards: yards, heated: heated };
+      var tries = [["", want]];
+      if (wd) tries.push(["a " + SIZES[0].join(" x ") + " ft house or another size that fits", dict(want, { wd: null })]);
+      if (Object.keys(yards).length) tries.push(["the UDO minimum yards", dict(want, { yards: {} })]);
+      if (mode) tries.push(["any split type", dict(want, { mode: null, pole: null })]);
+      if (park > 1) tries.push(["1 parking space", dict(want, { park: 1 })]);
+      if (remove !== undefined) tries.push([remove ? "keeping the house" : "removing the house", dict(want, { remove: undefined })]);
+      tries.push(["the best layout this lot allows", { park: 1, remove: undefined, wd: null, mode: null, yards: {}, heated: 1200 }]);
+      var k = 0, firstFail = null;
+      (function next() {
+        var tr = tries[k++];
+        solve({ id: "wish", list: build(tr[1]), score: PRESETS[1].score }, function (e) {
+          if (!e.none) { done({ e: e, msgs: msgs, bad: bad, relaxed: tr[0], firstFail: firstFail }); return; }
+          if (!firstFail) firstFail = e.closest ? e.closest.m.issues.slice(0, 3) : [e.none];
+          if (k < tries.length) next(); else done({ none: true, msgs: msgs, bad: bad, firstFail: firstFail });
+        });
+      })();
+    }
+    function dict(a, b) { var o = clone(a); Object.keys(b).forEach(function (k) { o[k] = b[k]; }); return o; }
+    function bindDescribe() {
+      var ta = $("#lr-wish"), box = $("#lr-chips"), go = $("#lr-wish-go"), out = $("#lr-opt-msg");
+      if (!ta || !box || !go) return;
+      var W = keep.W || (keep.W = {});
+      var paint = function () { box.innerHTML = chipsHTML(W); box.hidden = !box.innerHTML; };
+      ta.addEventListener("input", function () { var w = parseWish(ta.value); Object.keys(W).forEach(function (k) { delete W[k]; }); Object.assign(W, w); paint(); });
+      box.addEventListener("input", function (e) { var c = e.target.getAttribute("data-chip"); if (!c) return; var v = e.target.value; W[c] = e.target.tagName === "SELECT" ? v : (v === "" ? null : +v); });
+      box.addEventListener("click", function (e) { var x = e.target.getAttribute("data-chip-x"); if (x) { delete W[x]; paint(); } });
+      paint();
+      go.addEventListener("click", function () {
+        var known = CHIPS.some(function (c) { return W[c[0]] != null && W[c[0]] !== ""; });
+        if (!known) { out.innerHTML = pill("review", "Not understood") + ' <span>Lotline could not read that. Try words like "2 lots", "keep the house", "28 x 36 house", "2 parking spaces", "rear yard 30 ft" or "flag lot", or fill in: lots, split type, house width and depth, heated sf, parking, front, side and rear yard.</span>'; return; }
+        out.innerHTML = '<span class="lr-k">Working it out…</span>'; go.disabled = true;
+        describe(W, function (r) {
+          go.disabled = false; OPT.active = null; optTable();
+          var li = function (a, cls) { return a.length ? '<ul class="' + cls + '">' + a.map(function (x) { return "<li>" + esc(cap1(x)) + ".</li>"; }).join("") + "</ul>" : ""; };
+          if (r.none) { out.innerHTML = pill("fail", "No legal layout") + li(r.bad.concat(r.firstFail || []), "lr-bad"); return; }
+          var head = r.relaxed ? pill("fail", "Not possible as described") : pill("pass", "Drawn as described");
+          var why = r.relaxed ? li(r.firstFail.map(function (x) { return "As described: " + x; }), "lr-bad") + '<p>Closest legal option, using ' + esc(r.relaxed) + ':</p><button type="button" class="lr-btn sm" data-lr-closest>Draw the closest legal option</button>' : "";
+          keep.closest = r.e.st;
+          out.innerHTML = head + li(r.bad, "lr-bad") + li(r.msgs, "lr-fix") + why;
+          if (!r.relaxed) apply(r.e.st);
+        });
+      });
+      root.addEventListener("click", function (e) { if (e.target.closest("[data-lr-closest]") && keep.closest) { apply(keep.closest); var b = $("[data-lr-closest]"); if (b) b.replaceWith(pill("pass", "Drawn")); } });
+    }
+    root.addEventListener("click", function (e) {
+      var b = e.target.closest("[data-lr-preset]"); if (!b) return;
+      var r = OPT.res[b.getAttribute("data-lr-preset")]; if (!r || r.none) return;
+      OPT.active = b.getAttribute("data-lr-preset"); apply(r.st); optTable();
+      var msg = $("#lr-opt-msg"); if (msg) msg.innerHTML = pill("pass", "Drawn: " + b.textContent) + ' <span class="lr-k">Every rule screened here is met. Drag anything to adjust.</span>';
+    });
+
     bindControls();
     if (UI.base === "aerial") base(true);
     sync();
-    map.fit(bboxLL(LOT, 30), 24);
+    var fitLot = function () { map.fit(bboxLL(LOT, 8), 16); };
+    fitLot();
     draw();
-    return { calc: calc, state: S, data: D, ll: ll, fr: fr, map: map, draw: draw };
+    if (window.ResizeObserver) {                  // refit once the page has laid out, until the user moves the map
+      var mEl = $("#lr-map"), touched = false, lastW = 0, lastH = 0;
+      ["pointerdown", "wheel"].forEach(function (ev) { mEl.addEventListener(ev, function () { touched = true; }, { passive: true }); });
+      new ResizeObserver(function () { if (touched || (mEl.clientWidth === lastW && mEl.clientHeight === lastH)) return; lastW = mEl.clientWidth; lastH = mEl.clientHeight; fitLot(); draw(); }).observe(mEl);
+    }
+    setTimeout(runPresets, 50);
+    bindDescribe();
+    return { calc: calc, state: S, data: D, ll: ll, fr: fr, map: map, draw: draw, presets: OPT, solve: solve, evaluate: evaluate, trial: trial, parse: parseWish, describe: describe };
   }
 
   // ── page HTML ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1211,7 +1697,7 @@
       if (k[0] === "shed") return D.sheds.length > 0;
       if (k[0] === "stream") return D.streams.length + D.water.length > 0;
       if (k[0] === "buffer" || k[0] === "setback") return D.buffers.length > 0;
-      if (k[0] === "split" || k[0] === "envelope" || k[0] === "fail") return scr;
+      if (k[0] === "split" || k[0] === "envelope" || k[0] === "fail" || k[0] === "drive") return scr;
       return true;
     });
     var groups = GROUPS.filter(function (g) { return (g.id !== "stream" || hasWater) && (scr || ["lot", "house", "stream"].indexOf(g.id) >= 0) && (g.id !== "house" || hasHouse || D.sheds.length); });
@@ -1236,9 +1722,16 @@
       '<div class="lr-fld"><span>Shared driveway</span><div class="lr-seg" role="group" aria-label="Shared driveway"><button type="button" data-sh="1">Yes</button><button type="button" data-sh="0">No</button></div></div>' +
       '<div class="lr-fld lr-fld-r"><span>New lot line, ft from the street</span><input id="lr-in-line" type="number" step="0.5" aria-label="New lot line, feet from the street"><input id="lr-rg-line" type="range" step="0.5" aria-label="New lot line position"></div></div>' +
       '<div data-lr-side class="lr-wide" hidden><div class="lr-fld lr-fld-r"><span>New lot line, ft from the ' + (D.east_is_plus_x ? "west" : "east") + ' line</span><input id="lr-in-split" type="number" step="0.5" aria-label="New lot line position in feet"><input id="lr-rg-split" type="range" step="0.5" aria-label="New lot line position"></div></div>' +
+      '<div class="lr-fld"><span>Parking per home</span><div class="lr-seg" role="group" aria-label="Parking spaces per home">' + [0, 1, 2, 3, 4].filter(function (n) { return n <= RU.park.max; }).map(function (n) { return '<button type="button" data-pk="' + n + '">' + n + "</button>"; }).join("") + "</div></div>" +
+      (hasHouse ? '<div class="lr-fld"><span>Existing house</span><div class="lr-seg" role="group" aria-label="Existing house"><button type="button" data-rx="0">Keep</button><button type="button" data-rx="1">Remove</button></div></div>' : "") +
       '<div class="lr-fld lr-fld-3"><span>New house, ft</span><label>Width<input id="lr-in-w" type="number" min="10" max="80" step="1"></label><label>Depth<input id="lr-in-d" type="number" min="10" max="80" step="1"></label><label>Turn<input id="lr-in-rot" type="number" min="-180" max="180" step="1"></label></div>' +
       '<div id="lr-capbox" hidden><div class="lr-fld lr-fld-3"><span>House size limits</span><label>Heated sf<input id="lr-in-heated" type="number" min="300" step="10"></label><label>Stories<input id="lr-in-stories" type="number" min="1" step="1"></label><label>Height, ft<input id="lr-in-height" type="number" min="10" step="1"></label></div></div><p id="lr-cap-msg" class="lr-wide" hidden></p></div></section>';
     var paths = !D.isRes ? "" : '<section class="lr-card"><div class="lr-card-h"><h2>Subdivision Paths</h2></div>' + pathsHTML(D) + "</section>";
+    var options = !scr ? "" : '<section class="lr-card" id="lr-options"><div class="lr-card-h"><h2>Layout Options</h2><span class="lr-k">Every option is checked against each rule on this page. Click one to draw it.</span></div>' +
+      '<div class="lr-tscroll"><table id="lr-cmp" class="lr-t lr-cmp"><thead><tr><th>Option</th><th>Split</th><th>Homes and house size</th><th>Parking</th><th>Yard and open area</th><th>Pavement</th><th>Close margins (amount over the minimum, when within ' + RU.margin.ft + " ft or " + f0(RU.margin.sf) + " sf)</th></tr></thead><tbody></tbody></table></div>" +
+      '<p id="lr-opt-note" class="lr-k"></p><div class="lr-wishbox"><label for="lr-wish"><b>Describe what you want</b> <span class="lr-k">For example: keep the house, 2 lots, 28 x 36 house, 2 parking spaces, rear yard 30 ft.</span></label>' +
+      '<div class="lr-wishrow"><textarea id="lr-wish" rows="2" placeholder="Describe the layout in plain words"></textarea><button type="button" class="lr-btn lr-primary" id="lr-wish-go">Draw It</button></div>' +
+      '<div id="lr-chips" class="lr-chips" hidden></div><div id="lr-opt-msg" class="lr-optmsg" aria-live="polite"></div></div></section>';
     var req = !scr ? "" : '<section class="lr-card" id="lr-requirements"><div class="lr-card-h"><h2>Requirements</h2><div class="lr-req-bar"><span id="lr-req-state" class="lr-k"></span><span id="lr-req-count"></span></div></div>' +
       '<div class="lr-tscroll"><table id="lr-req" class="lr-t lr-req"><thead><tr><th>Requirement</th><th>Required</th><th>This Layout</th><th>Result</th></tr></thead><tbody></tbody></table></div>' +
       '<p class="lr-k">Condition: met in the design, on the plat or by agreement. Review: depends on a decision or review outside this screen.</p></section>';
@@ -1246,7 +1739,7 @@
       '<div class="lr-acts"><a class="lr-btn" href="' + esc(opts.back || "#/sourcing") + '">Back to Sourcing</a><button type="button" class="lr-btn" data-lr-print>Print or Save PDF</button></div></header>' +
       (notes.length ? '<p class="lr-draft">' + notes.join(" ") + "</p>" : "") +
       '<section class="lr-card lr-summary" id="lr-summary">' + summaryHTML(D, null) + "</section>" +
-      mapCard +
+      mapCard + options +
       ((paths + adjust) ? '<div class="lr-row2">' + paths + adjust + "</div>" : "") +
       req +
       '<section class="lr-card" id="lr-constraints"><div class="lr-card-h"><h2>Site Constraints</h2></div>' + constraintsHTML(D) + "</section>" +
